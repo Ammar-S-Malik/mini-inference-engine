@@ -95,7 +95,7 @@ class Attention(nn.Module):
         if cache is not None:
             k, v = cache.update(layer_idx, k, v)  # k, v now cover past + new tokens
 
-        # mask: bool, True = this query may attend to this key. Shape (1, 1, T, S).
+        # mask: bool, True = this query may attend to this key. Shape (B|1, 1, T, S).
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)  # fused kernel
         out = out.transpose(1, 2).contiguous().view(B, T, C)
         return self.c_proj(out)
@@ -134,17 +134,33 @@ class GPT2(nn.Module):
         self.h = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
         self.ln_f = nn.LayerNorm(cfg.n_embd, eps=1e-5)
 
-    def forward(self, idx, cache=None):
-        """idx: (B, T) token ids -> logits (B, T, vocab)."""
+    def forward(self, idx, cache=None, attention_mask=None, position_ids=None):
+        """idx: (B, T) token ids -> logits (B, T, vocab).
+
+        attention_mask: optional (B, past+T) tensor of 1 (real token) / 0 (padding),
+        covering cached tokens AND the new ones. Used for left-padded batches.
+        """
         B, T = idx.shape
         past = cache.seq_len if cache is not None else 0
         S = past + T
         assert S <= self.cfg.n_ctx, "sequence longer than context window"
         dev = idx.device
-        position_ids = torch.arange(past, S, device=dev)
+
+        if position_ids is None:
+            if attention_mask is None:
+                position_ids = torch.arange(past, S, device=dev)
+            else:  # position = number of real tokens before this one
+                position_ids = (attention_mask.long().cumsum(-1) - 1).clamp(min=0)[:, past:]
 
         # Causal mask (T, S): query i sits at absolute position S-T+i.
         mask = torch.ones(T, S, dtype=torch.bool, device=dev).tril(diagonal=S - T)[None, None]
+        if attention_mask is not None:
+            mask = mask & attention_mask.bool()[:, None, None, :]
+            # Let every position see itself so a padding row is never fully masked
+            # (an all-masked row would produce NaNs).
+            diag = torch.zeros(T, S, dtype=torch.bool, device=dev)
+            diag[torch.arange(T, device=dev), torch.arange(T, device=dev) + (S - T)] = True
+            mask = mask | diag[None, None]
 
         x = self.wte(idx) + self.wpe(position_ids)
         for i, block in enumerate(self.h):
