@@ -43,6 +43,38 @@ class KVCache:
     def seq_len(self) -> int:
         return 0 if self.k[0] is None else self.k[0].size(2)
 
+    def advance(self, n: int):  # grows by itself in update(); nothing to do
+        pass
+
+
+class StaticKVCache:
+    """Preallocated cache: one big buffer per layer, written in place.
+
+    No torch.cat and no reallocation per step. Buffers have shape
+    (batch, n_head, max_len, head_dim); `length` says how much is filled.
+    """
+
+    def __init__(self, n_layer, batch, n_head, max_len, head_dim, device, dtype):
+        shape = (batch, n_head, max_len, head_dim)
+        self.k = [torch.empty(shape, device=device, dtype=dtype) for _ in range(n_layer)]
+        self.v = [torch.empty(shape, device=device, dtype=dtype) for _ in range(n_layer)]
+        self.length = 0
+        self.max_len = max_len
+
+    def update(self, layer: int, k: torch.Tensor, v: torch.Tensor):
+        T, s = k.size(2), self.length
+        assert s + T <= self.max_len, "static cache is full"
+        self.k[layer][:, :, s : s + T] = k
+        self.v[layer][:, :, s : s + T] = v
+        return self.k[layer][:, :, : s + T], self.v[layer][:, :, : s + T]
+
+    @property
+    def seq_len(self) -> int:
+        return self.length
+
+    def advance(self, n: int):  # called once per forward, after all layers wrote
+        self.length += n
+
 
 class Attention(nn.Module):
     def __init__(self, cfg: GPT2Config):
@@ -117,6 +149,8 @@ class GPT2(nn.Module):
         x = self.wte(idx) + self.wpe(position_ids)
         for i, block in enumerate(self.h):
             x = block(x, i, cache, mask)
+        if cache is not None:
+            cache.advance(T)
         x = self.ln_f(x)
         return F.linear(x, self.wte.weight)  # lm_head is tied to wte
 
