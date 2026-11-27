@@ -1,7 +1,14 @@
-"""Continuous batching must produce the same tokens as generating each request alone.
+"""The batching engine must produce the same tokens as generating each request alone.
 
-Uses fewer slots than requests, so slots are freed and refilled mid-run.
+Checks both scheduling policies (continuous, static), with and without CUDA
+graphs. Uses fewer slots than requests, so slots are freed and refilled mid-run,
+and output lengths that cross several CUDA-graph attention buckets.
+
+Usage:  python verify_engine.py            (fp32)
+        python verify_engine.py --fp16
 """
+import sys
+
 import torch
 from transformers import AutoTokenizer
 
@@ -10,8 +17,10 @@ from generate import generate_cached
 from model import load_gpt2
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
+dtype = torch.float16 if "--fp16" in sys.argv else torch.float32
+tag = "fp16" if dtype == torch.float16 else "fp32"
 tok = AutoTokenizer.from_pretrained("gpt2")
-model = load_gpt2(device)
+model = load_gpt2(device, dtype)
 
 prompts = [
     "The future of efficient AI inference is",
@@ -23,22 +32,53 @@ prompts = [
     "The best way to learn programming is",
     "Scientists recently discovered that",
 ]
-new_tokens = [12, 40, 25, 8, 33, 18, 45, 22]  # different lengths -> slots finish at different times
+new_tokens = [12, 140, 25, 1, 33, 18, 90, 22]  # different lengths -> slots finish at different times
 
-reqs = [Request(i, tok(p).input_ids, n) for i, (p, n) in enumerate(zip(prompts, new_tokens))]
-stats = Engine(model, max_slots=3, max_len=128).run(reqs)  # 8 requests through 3 slots
 
-ok = True
-for r, p in zip(reqs, prompts):
+def make_requests():
+    return [Request(i, tok(p).input_ids, n) for i, (p, n) in enumerate(zip(prompts, new_tokens))]
+
+
+refs = []
+for r in make_requests():
     ids = torch.tensor([r.prompt_ids], device=device)
-    ref = generate_cached(model, ids, r.max_new_tokens)[0, len(r.prompt_ids):].tolist()
-    same = ref == r.tokens
-    ok &= same
-    print(f"[{'OK ' if same else 'BAD'}] req {r.rid}: {r.max_new_tokens:>2} tokens  {p!r}")
-    if not same:
-        print("   alone :", tok.decode(ref))
-        print("   engine:", tok.decode(r.tokens))
+    refs.append(generate_cached(model, ids, r.max_new_tokens)[0, len(r.prompt_ids):].tolist())
 
-print(f"\n{stats['tokens']} tokens in {stats['steps']} decode steps (3 slots, 8 requests)")
-assert ok, "continuous batching output differs from one-at-a-time output"
-print("All continuous-batching outputs match single-sequence outputs.")
+# In fp16 a different (but correct) kernel can flip greedy argmax when two tokens are
+# within rounding error of each other (one fp16 step is 0.0625 at |logit| ~ 100).
+# fp16 passes a mismatch only if, at the FIRST differing token, the reference model
+# itself rates the engine's choice within TIE_TOL of its own best token.
+TIE_TOL = 0.125
+
+
+@torch.no_grad()
+def near_tie(r, ref):
+    d = next(i for i, (a, b) in enumerate(zip(ref, r.tokens)) if a != b)
+    logits = model(torch.tensor([r.prompt_ids + ref[:d]], device=device))[0, -1].float()
+    gap = (logits[ref[d]] - logits[r.tokens[d]]).item()
+    return d, gap, dtype == torch.float16 and gap <= TIE_TOL
+
+
+modes = [(policy, g) for policy in ("continuous", "static") for g in (False, True) if not g or device == "cuda"]
+ok = True
+for policy, graph in modes:
+    reqs = make_requests()
+    stats = Engine(model, max_slots=3, max_len=192, policy=policy, cuda_graph=graph).run(reqs)  # 8 requests, 3 slots
+    name = f"{policy}, {'CUDA graphs' if graph else 'eager'}"
+    bad, ties = [], []
+    for r, ref in zip(reqs, refs):
+        if r.tokens != ref:
+            d, gap, tie = near_tie(r, ref)
+            (ties if tie else bad).append((r, d, gap))
+    ok &= not bad
+    status = "BAD" if bad else "OK "
+    print(f"[{tag}] [{status}] {name:<24} {stats['tokens']} tokens in {stats['steps']} decode steps")
+    for r, d, gap in ties:
+        print(f"   req {r.rid}: fp16 near-tie at token {d} (logit gap {gap:.3f}), allowed")
+    for r, d, gap in bad:
+        print(f"   req {r.rid} diverges at token {d} (logit gap {gap:.3f})")
+        print(f"   req {r.rid} alone :", tok.decode(refs[r.rid]))
+        print(f"   req {r.rid} engine:", tok.decode(r.tokens))
+
+assert ok, "engine output differs from one-at-a-time output"
+print("\nAll engine outputs match single-sequence outputs.")
