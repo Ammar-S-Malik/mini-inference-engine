@@ -82,6 +82,11 @@ class SlotKVCache:
     `lens`, so slots can hold sequences at different points and be refilled
     with a new request the moment the old one finishes.
     Buffers are zero-initialised: masked-out positions must hold finite values.
+
+    Two write modes:
+      * prefill (`prefill_slots` is set): k, v are (n, H, T, D) for n prompts,
+        written into the slots listed in `prefill_slots` at positions 0..T-1.
+      * decode: k, v are (slots, H, 1, D); slot i writes at position lens[i].
     """
 
     def __init__(self, n_layer, slots, n_head, max_len, head_dim, device, dtype):
@@ -89,14 +94,19 @@ class SlotKVCache:
         self.k = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(n_layer)]
         self.v = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(n_layer)]
         self.lens = torch.zeros(slots, dtype=torch.long, device=device)  # tokens cached per slot
+        self.slot_idx = torch.arange(slots, device=device)
         self.kv_len = 1  # how many key positions this decode step attends over
         self.max_len = max_len
+        self.prefill_slots = None
 
     def update(self, layer: int, k: torch.Tensor, v: torch.Tensor):
-        """Decode-step write: k, v are (slots, n_head, 1, head_dim)."""
-        idx = torch.arange(k.size(0), device=k.device)
-        self.k[layer][idx, :, self.lens] = k[:, :, 0]  # each slot writes at its own position
-        self.v[layer][idx, :, self.lens] = v[:, :, 0]
+        if self.prefill_slots is not None:  # prompts attend only to themselves
+            T = k.size(2)
+            self.k[layer][self.prefill_slots, :, :T] = k
+            self.v[layer][self.prefill_slots, :, :T] = v
+            return k, v
+        self.k[layer][self.slot_idx, :, self.lens] = k[:, :, 0]  # each slot writes at its own position
+        self.v[layer][self.slot_idx, :, self.lens] = v[:, :, 0]
         return self.k[layer][:, :, : self.kv_len], self.v[layer][:, :, : self.kv_len]
 
 
@@ -202,6 +212,37 @@ class GPT2(nn.Module):
             cache.advance(T)
         x = self.ln_f(x)
         return F.linear(x, self.wte.weight)  # lm_head is tied to wte
+
+    def prefill_slots(self, ids, prompt_lens, cache, slots):
+        """Prefill several prompts in one pass, writing their KV straight into `slots`.
+
+        ids: (n, T) RIGHT-padded prompts; prompt_lens: (n,) real lengths;
+        slots: (n,) target slot of each prompt (both on the model's device).
+        Right padding keeps every real token at its natural position, and the
+        padded keys land at or past lens[slot], where decode never looks.
+        Returns the logits of each prompt's last real token: (n, vocab).
+        """
+        n, T = ids.shape
+        assert T <= cache.max_len and T <= self.cfg.n_ctx, "prompt longer than cache / context"
+        dev = ids.device
+        pos = torch.arange(T, device=dev)
+        if n == 1:
+            mask, causal = None, True  # no padding: fused causal kernel
+        else:
+            causal = False
+            key_ok = pos[None, :] < prompt_lens[:, None]  # (n, T)
+            # a padded query row still sees key 0, so no row is ever fully masked
+            mask = torch.ones(T, T, dtype=torch.bool, device=dev).tril()[None, None] & key_ok[:, None, None, :]
+        cache.prefill_slots = slots
+        try:
+            x = self.wte(ids) + self.wpe(pos)
+            for i, block in enumerate(self.h):
+                x = block(x, i, cache, mask, causal)
+        finally:
+            cache.prefill_slots = None
+        cache.lens[slots] = prompt_lens
+        x = x[torch.arange(n, device=dev), prompt_lens - 1]  # only the last real token needs logits
+        return F.linear(self.ln_f(x), self.wte.weight)
 
     def decode_slots(self, tokens, cache, kv_len: int):
         """One decode step for every slot at once (continuous batching).
