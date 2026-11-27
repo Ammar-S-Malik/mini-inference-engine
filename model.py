@@ -3,7 +3,6 @@
 Everything in here is plain PyTorch ops on purpose: the point of the project is
 that you understand (and can later optimize) every line of the forward pass.
 """
-import math
 from dataclasses import dataclass
 
 import torch
@@ -108,7 +107,7 @@ class Attention(nn.Module):
         self.c_attn = nn.Linear(cfg.n_embd, 3 * cfg.n_embd)
         self.c_proj = nn.Linear(cfg.n_embd, cfg.n_embd)
 
-    def forward(self, x, layer_idx: int, cache=None, mask=None):
+    def forward(self, x, layer_idx: int, cache=None, mask=None, causal=False):
         B, T, C = x.shape
         H = self.n_head
         q, k, v = self.c_attn(x).split(C, dim=2)
@@ -121,7 +120,8 @@ class Attention(nn.Module):
             k, v = cache.update(layer_idx, k, v)  # k, v now cover past + new tokens
 
         # mask: bool, True = this query may attend to this key. Shape (B|1, 1, T, S).
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)  # fused kernel
+        # Without an explicit mask SDPA may pick its fastest (flash) kernel.
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal)
         out = out.transpose(1, 2).contiguous().view(B, T, C)
         return self.c_proj(out)
 
@@ -144,8 +144,8 @@ class Block(nn.Module):
         self.ln_2 = nn.LayerNorm(cfg.n_embd, eps=1e-5)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, layer_idx: int, cache=None, mask=None):
-        x = x + self.attn(self.ln_1(x), layer_idx, cache, mask)
+    def forward(self, x, layer_idx: int, cache=None, mask=None, causal=False):
+        x = x + self.attn(self.ln_1(x), layer_idx, cache, mask, causal)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -177,19 +177,27 @@ class GPT2(nn.Module):
             else:  # position = number of real tokens before this one
                 position_ids = (attention_mask.long().cumsum(-1) - 1).clamp(min=0)[:, past:]
 
-        # Causal mask (T, S): query i sits at absolute position S-T+i.
-        mask = torch.ones(T, S, dtype=torch.bool, device=dev).tril(diagonal=S - T)[None, None]
-        if attention_mask is not None:
-            mask = mask & attention_mask.bool()[:, None, None, :]
-            # Let every position see itself so a padding row is never fully masked
-            # (an all-masked row would produce NaNs).
-            diag = torch.zeros(T, S, dtype=torch.bool, device=dev)
-            diag[torch.arange(T, device=dev), torch.arange(T, device=dev) + (S - T)] = True
-            mask = mask | diag[None, None]
+        # Only build a mask when one is needed: an explicit mask rules out
+        # SDPA's flash kernel and costs several small kernel launches.
+        mask, causal = None, False
+        if attention_mask is None and T == 1:
+            pass  # one new query may attend to every cached key
+        elif attention_mask is None and past == 0:
+            causal = True  # plain prompt: SDPA's built-in causal masking
+        else:
+            # Causal mask (T, S): query i sits at absolute position S-T+i.
+            mask = torch.ones(T, S, dtype=torch.bool, device=dev).tril(diagonal=S - T)[None, None]
+            if attention_mask is not None:
+                mask = mask & attention_mask.bool()[:, None, None, :]
+                # Let every position see itself so a padding row is never fully masked
+                # (an all-masked row would produce NaNs).
+                diag = torch.zeros(T, S, dtype=torch.bool, device=dev)
+                diag[torch.arange(T, device=dev), torch.arange(T, device=dev) + (S - T)] = True
+                mask = mask | diag[None, None]
 
         x = self.wte(idx) + self.wpe(position_ids)
         for i, block in enumerate(self.h):
-            x = block(x, i, cache, mask)
+            x = block(x, i, cache, mask, causal)
         if cache is not None:
             cache.advance(T)
         x = self.ln_f(x)
