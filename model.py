@@ -250,6 +250,7 @@ class GPT2(nn.Module):
         tokens: (slots, 1) the last token of each slot's sequence.
         cache.lens[i] is that token's position. Returns logits (slots, vocab).
         """
+        assert kv_len <= min(cache.max_len, self.cfg.n_ctx), "sequence longer than cache / context"
         dev = tokens.device
         cache.kv_len = kv_len
         # slot i may attend to keys 0..lens[i] (its own new key is written at lens[i])

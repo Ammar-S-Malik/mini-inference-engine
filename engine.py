@@ -28,6 +28,8 @@ class Request:
 class Engine:
     def __init__(self, model, max_slots: int, max_len: int):
         cfg = model.cfg
+        if max_len > cfg.n_ctx:
+            raise ValueError(f"max_len={max_len} exceeds the model's context window ({cfg.n_ctx})")
         self.model = model
         self.S = max_slots
         self.max_len = max_len
@@ -67,11 +69,22 @@ class Engine:
         return first.tolist()  # one GPU->CPU sync per admission round
 
     # ---- main loop -------------------------------------------------------------------
+    def _validate(self, r: Request):
+        if len(r.prompt_ids) == 0:
+            raise ValueError(f"request {r.rid}: empty prompt")
+        if r.max_new_tokens < 1:
+            raise ValueError(f"request {r.rid}: max_new_tokens must be >= 1, got {r.max_new_tokens}")
+        if len(r.prompt_ids) + r.max_new_tokens > self.max_len:
+            raise ValueError(
+                f"request {r.rid}: prompt ({len(r.prompt_ids)}) + max_new_tokens ({r.max_new_tokens}) "
+                f"exceeds max_len ({self.max_len})"
+            )
+
     @torch.no_grad()
     def run(self, requests):
         """Serve all requests; returns timing stats. Requests are mutated in place."""
         for r in requests:
-            assert len(r.prompt_ids) + r.max_new_tokens <= self.max_len, "request too long for max_len"
+            self._validate(r)
         S = self.S
         waiting = deque(sorted(requests, key=lambda r: r.arrival))
         slots = [None] * S  # slot -> Request
@@ -109,7 +122,7 @@ class Engine:
                     r.tokens, r.t_first = [tok], t
                     slots[s], lens_py[s] = r, len(r.prompt_ids)
                     n_active += 1
-                    if len(r.tokens) >= r.max_new_tokens:  # 1-token request
+                    if r.max_new_tokens == 1:
                         done.append(s)
                 if done:
                     retire(done, t)
