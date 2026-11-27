@@ -1,7 +1,10 @@
-"""Greedy generation loops: naive (recompute everything) vs. KV-cached."""
+"""Reference greedy generation loops: naive (recompute everything), KV-cached, batched.
+
+These are the simple, eager references the optimized Engine is checked against.
+"""
 import torch
 
-from model import KVCache
+from model import KVCache, StaticKVCache
 
 
 @torch.no_grad()
@@ -36,8 +39,6 @@ def generate_batched(model, input_ids, attention_mask, max_new_tokens):
     input_ids / attention_mask: (B, P). Every sequence gets exactly
     max_new_tokens new tokens (EOS is ignored, so benchmarks are comparable).
     """
-    from model import StaticKVCache
-
     B, P = input_ids.shape
     cfg = model.cfg
     p = next(model.parameters())
