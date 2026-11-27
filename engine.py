@@ -6,7 +6,11 @@ once and the next waiting request is prefilled into it, so the batch never
 idles waiting for its longest member. policy="static" only admits a new group
 when every slot is free, which is what classic static batching does. Both
 policies run exactly the same kernels, so comparing them isolates scheduling.
+
+On CUDA the decode step is captured in CUDA graphs (one per attention-length
+bucket), which removes the per-kernel launch overhead that dominates small batches.
 """
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -28,7 +32,8 @@ class Request:
 
 
 class Engine:
-    def __init__(self, model, max_slots: int, max_len: int, policy: str = "continuous"):
+    def __init__(self, model, max_slots: int, max_len: int, policy: str = "continuous",
+                 cuda_graph: bool = None, bucket: int = 64):
         cfg = model.cfg
         if max_len > cfg.n_ctx:
             raise ValueError(f"max_len={max_len} exceeds the model's context window ({cfg.n_ctx})")
@@ -45,6 +50,12 @@ class Engine:
         )
         self.cur = torch.zeros(max_slots, 1, dtype=torch.long, device=self.device)  # last token per slot
         self.act = torch.zeros(max_slots, dtype=torch.long, device=self.device)  # 1 = slot is generating
+        self.bucket = bucket
+        self.graphs = {}  # kv_len bucket -> (CUDAGraph, next-token output tensor)
+        if cuda_graph is None:
+            cuda_graph = self.device.type == "cuda"
+        if cuda_graph:
+            self._capture_graphs()
 
     # ---- decode step -----------------------------------------------------------------
     def _step(self, kv_len: int) -> torch.Tensor:
@@ -53,6 +64,37 @@ class Engine:
         self.cur.copy_(nxt[:, None])
         self.cache.lens.add_(self.act)
         return nxt
+
+    def _bucket_of(self, kv_len: int) -> int:
+        return min(self.max_len, math.ceil(kv_len / self.bucket) * self.bucket)
+
+    @torch.no_grad()
+    def _capture_graphs(self):
+        """Capture one CUDA graph per kv_len bucket. Run with every slot idle (lens = 0)."""
+        self.cache.lens.zero_()
+        self.act.zero_()
+        sizes = sorted({self._bucket_of(n) for n in range(1, self.max_len + 1)})
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):  # warm up kernels/cuBLAS outside of capture
+            for n in sizes:
+                self._step(n)
+        torch.cuda.current_stream().wait_stream(side)
+        pool = None
+        for n in sizes:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=pool):
+                out = self._step(n)
+            pool = g.pool()
+            self.graphs[n] = (g, out)
+        torch.cuda.synchronize()
+
+    def _decode(self, kv_len: int) -> torch.Tensor:
+        if self.graphs:
+            g, out = self.graphs[self._bucket_of(kv_len)]
+            g.replay()
+            return out
+        return self._step(kv_len)
 
     # ---- prefill ---------------------------------------------------------------------
     def _prefill(self, batch):
@@ -139,7 +181,7 @@ class Engine:
 
             # 2) one decode step for all slots
             kv_len = max(lens_py[s] for s in range(S) if slots[s] is not None) + 1
-            out = self._step(kv_len).tolist()  # one GPU->CPU sync per step
+            out = self._decode(kv_len).tolist()  # one GPU->CPU sync per step
             steps += 1
             t = time.perf_counter() - t0
 

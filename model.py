@@ -87,6 +87,7 @@ class SlotKVCache:
       * prefill (`prefill_slots` is set): k, v are (n, H, T, D) for n prompts,
         written into the slots listed in `prefill_slots` at positions 0..T-1.
       * decode: k, v are (slots, H, 1, D); slot i writes at position lens[i].
+        Every index lives on the GPU, so a CUDA graph can capture this step.
     """
 
     def __init__(self, n_layer, slots, n_head, max_len, head_dim, device, dtype):
@@ -249,6 +250,7 @@ class GPT2(nn.Module):
 
         tokens: (slots, 1) the last token of each slot's sequence.
         cache.lens[i] is that token's position. Returns logits (slots, vocab).
+        Shapes depend only on (slots, kv_len), so a CUDA graph can capture it.
         """
         assert kv_len <= min(cache.max_len, self.cfg.n_ctx), "sequence longer than cache / context"
         dev = tokens.device
