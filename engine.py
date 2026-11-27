@@ -1,9 +1,11 @@
-"""Continuous batching engine.
+"""Batching engine: continuous or static scheduling over a fixed pool of slots.
 
 A fixed pool of `max_slots` sequence slots. Every step decodes ALL slots in one
-forward pass. As soon as a request finishes, its slot is freed and the next
-waiting request is prefilled into it, so the batch never idles waiting for its
-longest member (which is what static batching does).
+forward pass. With policy="continuous", a finished request frees its slot at
+once and the next waiting request is prefilled into it, so the batch never
+idles waiting for its longest member. policy="static" only admits a new group
+when every slot is free, which is what classic static batching does. Both
+policies run exactly the same kernels, so comparing them isolates scheduling.
 """
 import time
 from collections import deque
@@ -26,13 +28,16 @@ class Request:
 
 
 class Engine:
-    def __init__(self, model, max_slots: int, max_len: int):
+    def __init__(self, model, max_slots: int, max_len: int, policy: str = "continuous"):
         cfg = model.cfg
         if max_len > cfg.n_ctx:
             raise ValueError(f"max_len={max_len} exceeds the model's context window ({cfg.n_ctx})")
+        if policy not in ("continuous", "static"):
+            raise ValueError(f"unknown policy {policy!r}")
         self.model = model
         self.S = max_slots
         self.max_len = max_len
+        self.policy = policy
         p = next(model.parameters())
         self.device, self.dtype = p.device, p.dtype
         self.cache = SlotKVCache(
@@ -109,23 +114,24 @@ class Engine:
         t0 = time.perf_counter()
         while waiting or n_active:
             now = time.perf_counter() - t0
-            # 1) admit waiting requests into free slots
-            batch = []
-            for s in range(S):
-                if slots[s] is None and waiting and waiting[0].arrival <= now:
-                    batch.append((s, waiting.popleft()))
-            if batch:
-                first = self._prefill(batch)
-                t = time.perf_counter() - t0
-                done = []
-                for (s, r), tok in zip(batch, first):
-                    r.tokens, r.t_first = [tok], t
-                    slots[s], lens_py[s] = r, len(r.prompt_ids)
-                    n_active += 1
-                    if r.max_new_tokens == 1:
-                        done.append(s)
-                if done:
-                    retire(done, t)
+            # 1) admit waiting requests into free slots (static: only into an empty pool)
+            if self.policy == "continuous" or n_active == 0:
+                batch = []
+                for s in range(S):
+                    if slots[s] is None and waiting and waiting[0].arrival <= now:
+                        batch.append((s, waiting.popleft()))
+                if batch:
+                    first = self._prefill(batch)
+                    t = time.perf_counter() - t0
+                    done = []
+                    for (s, r), tok in zip(batch, first):
+                        r.tokens, r.t_first = [tok], t
+                        slots[s], lens_py[s] = r, len(r.prompt_ids)
+                        n_active += 1
+                        if r.max_new_tokens == 1:
+                            done.append(s)
+                    if done:
+                        retire(done, t)
             if n_active == 0:
                 if waiting:
                     time.sleep(0.0005)  # nothing running, next request not here yet
