@@ -27,7 +27,7 @@ class Request:
     max_new_tokens: int
     arrival: float = 0.0  # seconds after the run starts
     tokens: list = field(default_factory=list)  # generated tokens
-    t_first: float = None  # time the first token was produced
+    t_first: float = None  # time the first token was produced (seconds after run start)
     t_done: float = None
 
 
@@ -129,7 +129,7 @@ class Engine:
 
     @torch.no_grad()
     def run(self, requests):
-        """Serve all requests; returns timing stats. Requests are mutated in place."""
+        """Serve all requests; returns stats. Requests are mutated in place."""
         for r in requests:
             self._validate(r)
         S = self.S
@@ -202,5 +202,32 @@ class Engine:
             torch.cuda.synchronize()
         total = time.perf_counter() - t0
         n_tok = sum(len(r.tokens) for r in requests)
-        return {"seconds": total, "tokens": n_tok, "tok_per_s": n_tok / total, "steps": steps}
+        return {"seconds": total, "tokens": n_tok, "tok_per_s": n_tok / total, "steps": steps,
+                **latency_stats(requests)}
 
+    def generate(self, prompts, max_new_tokens: int):
+        """Greedy-generate max_new_tokens for each prompt (list of token-id lists)."""
+        reqs = [Request(i, p, max_new_tokens) for i, p in enumerate(prompts)]
+        self.run(reqs)
+        return [r.tokens for r in reqs]
+
+
+def _pct(xs, q):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(round(q / 100 * (len(xs) - 1))))]
+
+
+def latency_stats(requests):
+    """Per-request latency, measured from each request's arrival.
+
+    TTFT = time to first token. TPOT = time per output token after the first.
+    """
+    ttft = [r.t_first - r.arrival for r in requests]
+    e2e = [r.t_done - r.arrival for r in requests]
+    tpot = [(r.t_done - r.t_first) / (len(r.tokens) - 1) for r in requests if len(r.tokens) > 1]
+    out = {}
+    for name, xs in (("ttft", ttft), ("tpot", tpot), ("e2e", e2e)):
+        if xs:
+            out[name + "_p50"], out[name + "_p99"] = _pct(xs, 50), _pct(xs, 99)
+            out[name + "_mean"] = sum(xs) / len(xs)
+    return out
