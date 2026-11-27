@@ -1,4 +1,10 @@
-"""Batched generation (left padding + static cache) must match one-at-a-time generation."""
+"""Batched generation (left padding + static cache) must match one-at-a-time generation.
+
+Usage:  python verify_batch.py            (fp32)
+        python verify_batch.py --fp16
+"""
+import sys
+
 import torch
 from transformers import AutoTokenizer
 
@@ -6,10 +12,12 @@ from generate import generate_batched, generate_cached
 from model import load_gpt2
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
+dtype = torch.float16 if "--fp16" in sys.argv else torch.float32
+tag = "fp16" if dtype == torch.float16 else "fp32"
 tok = AutoTokenizer.from_pretrained("gpt2")
 tok.pad_token = tok.eos_token
 tok.padding_side = "left"
-model = load_gpt2(device)
+model = load_gpt2(device, dtype)
 
 prompts = [
     "The future of efficient AI inference is",
@@ -31,7 +39,7 @@ for i, prompt in enumerate(prompts):
     got = batched[i, P:]
     same = torch.equal(single, got)
     ok &= same
-    print(f"[{'OK ' if same else 'BAD'}] {prompt!r} (prompt len {single_ids.size(1)}, padded to {P})")
+    print(f"[{tag}] [{'OK ' if same else 'BAD'}] {prompt!r} (prompt len {single_ids.size(1)}, padded to {P})")
     if not same:
         print("   single :", tok.decode(single))
         print("   batched:", tok.decode(got))
