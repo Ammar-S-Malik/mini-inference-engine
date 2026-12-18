@@ -1,6 +1,6 @@
 # Benchmarks
 
-**Setup:** NVIDIA GeForce RTX 5060, PyTorch 2.15.0 (CUDA 13.4), transformers 5.24.1 with `attn_implementation=sdpa`, Python 3.12.8, GPT-2 small, greedy decoding, desktop PC (expect a few percent of run-to-run noise). Every script prints this banner so results can be matched to versions.
+**Setup:** NVIDIA GeForce RTX 5060, PyTorch 2.15.0 (CUDA 13.4), transformers 5.24.1 with `attn_implementation=sdpa`, triton-windows 3.9.0 (fused mode), Python 3.12.8, GPT-2 small, greedy decoding, desktop PC (expect a few percent of run-to-run noise). Every script prints this banner so results can be matched to versions.
 
 **Method:**
 
@@ -126,73 +126,117 @@ The "vs HF" column mixes two effects (a faster implementation and a better sched
 
 Under arrivals, latency is where continuous batching really wins. A new request starts within one decode step instead of waiting for the whole current group to finish: median TTFT drops from hundreds of milliseconds to 6 to 8 ms, and median end-to-end latency falls by 2 to 3x. The trade-off is visible too: **TPOT is 30 to 50% higher with continuous batching**, because its batches are fuller and every admission pauses decoding for a prefill. Chunked prefill is the standard fix; section 5 measures when it helps here.
 
-## 5. Chunked prefill (`benchmark_chunked.py`)
+## 5. Chunked prefill and fused steps (`benchmark_chunked.py`)
 
-16 slots, 160 requests arriving as a Poisson process at 50% and 80% of capacity. One request in four has a **700-token prompt**, the rest have short prompts; outputs are 64 to 192 tokens. The budget is `max_batched_tokens`: per step, decodes first, then prompt chunks fill the rest ("none" = whole prompts, the engine before this change). **ITL** (inter-token latency) is every gap between two consecutive tokens of a request; its p99 and max show the stalls a long prefill causes, which TPOT (a per-request average) hides. Times in ms; each row is the median of 3 runs by ITL p99.
+16 slots, 160 requests arriving as a Poisson process at 50% and 80% of capacity. One request in four has a **700-token prompt**, the rest have short prompts; outputs are 64 to 192 tokens. The budget is `max_batched_tokens`: per step, decodes first, then prompt chunks fill the rest ("none" = whole prompts). Each budget runs in two modes:
 
-**fp32** (capacity about 14 requests/s)
+- **separate**: the default engine. Chunks (or whole prompts) run as their own eager pass between CUDA-graphed decode steps.
+- **fused**: `fused=True`. Decodes and chunks share **one** pass per step, captured in CUDA graphs per token bucket, with the Triton attention kernel ([DESIGN.md](DESIGN.md#fused-steps-and-the-triton-attention-kernel)).
 
-| load | budget | ITL p50 | ITL p99 | ITL max | TPOT p50 | TTFT p50 | TTFT p99 | tokens/s |
-|---|---|---|---|---|---|---|---|---|
-| 50% | none | 9.0 | 26.3 | 61.0 | 9.4 | 11 | 69 | 814 |
-| 50% | 512 | 9.0 | 21.2 | 33.4 | 9.4 | 12 | 69 | 814 |
-| 50% | 256 | 9.0 | 18.8 | 29.9 | 9.5 | 12 | 101 | 813 |
-| 50% | 128 | 9.0 | 18.2 | 21.6 | 9.6 | 12 | 190 | 813 |
-| 50% | 64 | 9.0 | 21.7 | 24.1 | 10.3 | 157 | 718 | 793 |
-| 80% | none | 9.0 | 26.4 | 60.9 | 9.9 | 18 | 593 | 1215 |
-| 80% | 512 | 9.0 | 21.3 | 33.9 | 10.0 | 31 | 680 | 1209 |
-| 80% | 256 | 9.0 | 19.2 | 27.5 | 10.1 | 45 | 743 | 1205 |
-| 80% | 128 | 9.0 | 19.7 | 21.5 | 10.7 | 103 | 1093 | 1172 |
-| 80% | 64 | 9.5 | 21.7 | 22.6 | 12.3 | 334 | 2333 | 1080 |
+**ITL** (inter-token latency) is every gap between two consecutive tokens of a request; its p99 and max show the stalls a long prefill causes, which TPOT (a per-request average) hides. Times in ms; each row is the median of 3 runs by ITL p99.
 
 **fp16** (capacity about 38 requests/s)
 
-| load | budget | ITL p50 | ITL p99 | ITL max | TPOT p50 | TTFT p50 | TTFT p99 | tokens/s |
-|---|---|---|---|---|---|---|---|---|
-| 50% | none | 3.1 | 10.1 | 18.4 | 3.4 | 7 | 22 | 2293 |
-| 50% | 512 | 3.1 | 9.9 | 13.2 | 3.5 | 7 | 31 | 2293 |
-| 50% | 256 | 3.1 | 9.7 | 15.8 | 3.5 | 7 | 63 | 2293 |
-| 50% | 128 | 3.1 | 13.2 | 15.9 | 3.8 | 46 | 248 | 2241 |
-| 50% | 64 | 3.2 | 15.6 | 16.0 | 5.8 | 184 | 1219 | 1984 |
-| 80% | none | 3.1 | 9.9 | 18.5 | 3.6 | 8 | 269 | 3382 |
-| 80% | 512 | 3.1 | 10.8 | 15.6 | 3.7 | 15 | 353 | 3324 |
-| 80% | 256 | 3.1 | 10.0 | 15.4 | 3.9 | 25 | 443 | 3270 |
-| 80% | 128 | 3.2 | 14.8 | 15.7 | 4.9 | 172 | 998 | 2961 |
-| 80% | 64 | 3.3 | 15.5 | 70.4 | 6.6 | 1138 | 3266 | 2143 |
+| load | mode | budget | ITL p50 | ITL p99 | ITL max | TPOT p50 | TTFT p50 | TTFT p99 | tokens/s |
+|---|---|---|---|---|---|---|---|---|---|
+| 50% | separate | none | 3.1 | 9.6 | 18.4 | 3.4 | 7 | 19 | 2304 |
+| 50% | separate | 256 | 3.1 | 11.6 | 16.6 | 3.6 | 9 | 93 | 2303 |
+| 50% | separate | 128 | 3.1 | 15.3 | 16.8 | 4.0 | 53 | 337 | 2222 |
+| 50% | fused | none | 1.2 | 1.4 | 5.1 | 1.2 | 2 | 9 | 2322 |
+| 50% | fused | 256 | 1.2 | 2.2 | 2.6 | 1.2 | 2 | 11 | 2323 |
+| 50% | fused | 128 | 1.2 | 1.6 | 2.1 | 1.2 | 2 | 15 | 2323 |
+| 50% | fused | 64 | 1.2 | 1.5 | 1.6 | 1.2 | 2 | 29 | 2323 |
+| 80% | separate | none | 3.1 | 10.9 | 18.5 | 3.7 | 9 | 294 | 3374 |
+| 80% | separate | 512 | 3.1 | 11.3 | 16.3 | 3.9 | 16 | 388 | 3316 |
+| 80% | separate | 256 | 3.1 | 12.4 | 15.2 | 4.1 | 27 | 509 | 3235 |
+| 80% | separate | 128 | 3.2 | 15.1 | 16.1 | 5.1 | 218 | 1111 | 2914 |
+| 80% | separate | 64 | 3.2 | 15.7 | 49.6 | 6.4 | 1041 | 2972 | 2229 |
+| 80% | fused | none | 1.2 | 1.5 | 9.9 | 1.2 | 2 | 11 | 3688 |
+| 80% | fused | 512 | 1.2 | 2.4 | 3.9 | 1.2 | 2 | 10 | 3687 |
+| 80% | fused | 256 | 1.2 | 2.3 | 2.5 | 1.2 | 2 | 12 | 3687 |
+| 80% | fused | 128 | 1.2 | 1.6 | 1.8 | 1.2 | 2 | 17 | 3687 |
+| 80% | fused | 64 | 1.2 | 1.5 | 1.7 | 1.2 | 2 | 32 | 3686 |
 
-**fp32: chunking works as intended.** A budget of 128 to 256 cuts the worst stall from 61 ms to 22 to 30 ms and ITL p99 by about 25%, at unchanged throughput. The price is time to first token: a long prompt now takes several steps to prefill, and at 80% load median TTFT grows from 18 ms to 45 ms (256) or 103 ms (128). Below 128 the extra passes cost more than they save.
+**fp32** (capacity about 14 requests/s)
 
-**fp16: chunking does not help at this model size.** A prefill pass costs a fixed ~4 ms (Python plus a few hundred eager kernel launches) and only ~3 µs per prompt token, so a 700-token prefill (~6 ms) is barely more than the overhead of any pass. Splitting it adds passes without removing real work: ITL p99 stays at 10 ms down to a budget of 256 and gets worse below, while TTFT grows sharply. Chunked prefill is built for prefills that take hundreds of milliseconds (larger models, longer prompts). Making it pay off here would need cheaper chunk passes: running them in the same forward pass as the decode step, as vLLM and Sarathi-Serve do, or capturing them in CUDA graphs (see [DESIGN.md](DESIGN.md#chunked-prefill)).
+| load | mode | budget | ITL p50 | ITL p99 | ITL max | TPOT p50 | TTFT p50 | TTFT p99 | tokens/s |
+|---|---|---|---|---|---|---|---|---|---|
+| 50% | separate | none | 9.0 | 26.3 | 60.4 | 9.4 | 12 | 66 | 814 |
+| 50% | separate | 128 | 9.0 | 18.7 | 22.6 | 9.7 | 12 | 192 | 813 |
+| 50% | fused | none | 3.9 | 4.8 | 39.0 | 3.9 | 6 | 44 | 819 |
+| 50% | fused | 128 | 3.9 | 7.6 | 8.2 | 4.0 | 7 | 77 | 819 |
+| 50% | fused | 64 | 3.9 | 6.0 | 6.1 | 4.0 | 7 | 122 | 819 |
+| 80% | separate | none | 9.0 | 26.4 | 61.0 | 9.9 | 19 | 612 | 1214 |
+| 80% | separate | 512 | 9.0 | 21.4 | 33.8 | 10.0 | 32 | 673 | 1209 |
+| 80% | separate | 256 | 9.0 | 19.1 | 27.1 | 10.1 | 45 | 755 | 1204 |
+| 80% | separate | 128 | 9.0 | 20.1 | 21.2 | 10.7 | 106 | 1098 | 1171 |
+| 80% | separate | 64 | 9.5 | 21.3 | 22.3 | 12.0 | 280 | 2143 | 1092 |
+| 80% | fused | none | 4.1 | 20.7 | 38.9 | 4.3 | 7 | 50 | 1299 |
+| 80% | fused | 512 | 4.2 | 13.9 | 15.7 | 4.3 | 7 | 41 | 1298 |
+| 80% | fused | 256 | 4.2 | 10.4 | 11.2 | 4.3 | 7 | 55 | 1298 |
+| 80% | fused | 128 | 4.2 | 8.3 | 8.9 | 4.4 | 7 | 88 | 1298 |
+| 80% | fused | 64 | 4.2 | 6.4 | 6.5 | 4.4 | 7 | 134 | 1299 |
 
-![Chunked prefill, fp32](../benchmark_chunked_fp32.png)
+(The full output, every budget at both loads, is printed by the script.)
+
+**Separate passes: chunking helps only in fp32.** In fp32 a budget of 128 to 256 cuts the worst stall from 61 ms to 21 to 27 ms, but costs time to first token (median 19 → 45 to 106 ms at 80% load). In fp16 it does not help at all: a separate pass costs a fixed ~4 ms of Python and eager kernel launches, and a 700-token prefill only ~6 ms, so splitting it adds passes without removing real work.
+
+**Fused steps: chunking now does what it is for, in both precisions.** With the chunk riding in the decode step, splitting a prompt costs almost nothing extra, so smaller budgets simply cap the stall:
+
+- **fp16, 80% load, budget 128:** ITL p99 **15.1 → 1.6 ms**, worst stall **16 → 1.8 ms**, median TTFT **218 → 2 ms**, throughput **+27%** (2914 → 3687 tokens/s) against separate passes at the same budget. Against the old default (separate, no chunking): ITL p99 10.9 → 1.6 ms, worst stall 18.5 → 1.8 ms, TTFT p99 294 → 17 ms.
+- **fp32, 80% load, budget 64:** ITL p99 **26.4 → 6.4 ms** and worst stall **61 → 6.5 ms** against the old default, with throughput up 7% and median TTFT down from 19 to 7 ms. The TTFT tail (p99 134 ms vs 612) is the one cost of a small budget.
+
+**Where the gain comes from.** Three things, in order of size:
+
+1. **Ragged attention.** The old graphed decode step attends every slot over the *longest* slot's length (rounded up to a 64-position bucket), with masking. One 700-token request makes all 16 slots read ~768 positions. The Triton kernel stops at each request's own length. Measured in fp16 with 16 slots: one request at 900 positions and fifteen at 100 cost **3.33 ms** per step in the old engine and **1.36 ms** fused (all at 100: 1.41 vs 1.18 ms). This is why ITL p50 drops from 3.1 to 1.2 ms even in steps with no prefill.
+2. **No separate prefill passes.** A chunk adds about 1.6 ms to a fused step (fp16, 256 tokens) instead of a 4.6 ms eager pass of its own.
+3. **Graphs for every step.** Prefill work is captured too, so no step pays eager launch overhead.
+
+The throughput gain is smaller than the step-time gain because at these loads the engine is often waiting for requests to arrive.
+
+![Chunked prefill and fused steps, fp16](../benchmark_chunked_fp16.png)
 
 ## 6. Paged KV cache (`benchmark_paged.py`)
 
-The 256-request mixed workload of section 3 (outputs 16 to 256 tokens), all waiting at t=0, `max_len` 320. A request writes 108 KV positions on average, but a contiguous slot reserves 320. Within each block of rows, **every configuration has the same KV memory**: *N* contiguous slots, or the same number of positions as 16-position blocks. "Peak running" is the most requests in flight at once. Throughput counts useful tokens; best of 2 runs.
+The 256-request mixed workload of section 3 (outputs 16 to 256 tokens), all waiting at t=0, `max_len` 320. A request writes 108 KV positions on average, but a contiguous slot reserves 320. Within each block of rows, **every configuration has the same KV memory**: *N* contiguous slots, or the same number of positions as 16-position blocks. "Peak running" is the most requests in flight at once. Throughput counts useful tokens; best of 2 runs. "vs base" compares with the separate-pass contiguous cache, the engine's default.
 
-| KV budget (positions) | cache | slots | peak running | fp32 tok/s | vs contiguous | fp16 tok/s | vs contiguous |
-|---|---|---|---|---|---|---|---|
-| 1280 | contiguous | 4 | 4 | 1662 | 1.00x | 2890 | 1.00x |
-| 1280 | paged | 4 | 4 | 1468 | 0.88x | 2552 | 0.88x |
-| 1280 | paged | 8 | 8 | 1705 | **1.03x** | 3331 | **1.15x** |
-| 1280 | paged | 16 | 13 | 1160 | 0.70x | 2831 | 0.98x |
-| 2560 | contiguous | 8 | 8 | 2420 | 1.00x | 4479 | 1.00x |
-| 2560 | paged | 8 | 8 | 2053 | 0.85x | 3815 | 0.85x |
-| 2560 | paged | 16 | 16 | 2072 | 0.86x | 4765 | **1.06x** |
-| 2560 | paged | 32 | 25 | 1465 | 0.61x | 3597 | 0.80x |
-| 5120 | contiguous | 16 | 16 | 2806 | 1.00x | 6469 | 1.00x |
-| 5120 | paged | 16 | 16 | 2277 | 0.81x | 5049 | 0.78x |
-| 5120 | paged | 32 | 32 | 2527 | 0.90x | 6020 | 0.93x |
-| 5120 | paged | 64 | 45 | 1551 | 0.55x | 4137 | 0.64x |
+- **separate**: graphed decode steps; the paged cache gathers each slot's blocks into a contiguous copy, then calls SDPA.
+- **fused**: `fused=True`; the Triton kernel reads keys and values through the block table, with no copy.
 
-**Capacity: the paged cache does what it should.** In the same memory it runs up to 2.8x more requests at once (45 instead of 16), because each request holds only its own positions.
+| KV budget (positions) | mode | cache | slots | peak running | fp32 tok/s | vs base | fp16 tok/s | vs base |
+|---|---|---|---|---|---|---|---|---|
+| 1280 | separate | contiguous | 4 | 4 | 1669 | 1.00x | 2953 | 1.00x |
+| 1280 | separate | paged | 4 | 4 | 1477 | 0.89x | 2600 | 0.88x |
+| 1280 | separate | paged | 8 | 8 | 1729 | 1.04x | 3341 | 1.13x |
+| 1280 | separate | paged | 16 | 13 | 1158 | 0.69x | 2878 | 0.97x |
+| 1280 | fused | contiguous | 4 | 4 | 2008 | 1.20x | 3936 | 1.33x |
+| 1280 | fused | paged | 4 | 4 | 1962 | 1.18x | 3801 | 1.29x |
+| 1280 | fused | paged | 8 | 8 | 2732 | **1.64x** | 5734 | **1.94x** |
+| 1280 | fused | paged | 16 | 13 | 1975 | 1.18x | 5741 | **1.94x** |
+| 2560 | separate | contiguous | 8 | 8 | 2412 | 1.00x | 4524 | 1.00x |
+| 2560 | separate | paged | 8 | 8 | 2071 | 0.86x | 3739 | 0.83x |
+| 2560 | separate | paged | 16 | 16 | 2075 | 0.86x | 4807 | 1.06x |
+| 2560 | separate | paged | 32 | 25 | 1474 | 0.61x | 3549 | 0.78x |
+| 2560 | fused | contiguous | 8 | 8 | 3431 | 1.42x | 7343 | 1.62x |
+| 2560 | fused | paged | 8 | 8 | 3346 | 1.39x | 7069 | 1.56x |
+| 2560 | fused | paged | 16 | 16 | 3712 | **1.54x** | 10815 | **2.39x** |
+| 2560 | fused | paged | 32 | 25 | 3631 | 1.51x | 9813 | 2.17x |
+| 5120 | separate | contiguous | 16 | 16 | 2774 | 1.00x | 6228 | 1.00x |
+| 5120 | separate | paged | 16 | 16 | 2292 | 0.83x | 5008 | 0.80x |
+| 5120 | separate | paged | 32 | 32 | 2541 | 0.92x | 5967 | 0.96x |
+| 5120 | separate | paged | 64 | 45 | 1559 | 0.56x | 4089 | 0.66x |
+| 5120 | fused | contiguous | 16 | 16 | 4312 | 1.55x | 12889 | 2.07x |
+| 5120 | fused | paged | 16 | 16 | 4244 | 1.53x | 12363 | 1.99x |
+| 5120 | fused | paged | 32 | 32 | 6020 | **2.17x** | 16728 | **2.69x** |
+| 5120 | fused | paged | 64 | 45 | 4760 | 1.72x | 15162 | 2.43x |
 
-**Throughput: at GPT-2-small scale, that capacity mostly does not turn into speed yet.** Two costs eat it:
+**Capacity.** In the same memory the paged cache runs up to 2.8x more requests at once (45 instead of 16), because each request holds only its own positions.
 
-- **The block gather.** Attention copies each slot's blocks into a contiguous tensor every step. With the same slots (rows 2, 6, 10) this costs 12 to 22%. Measured on its own, the gather for 64 slots at 256 positions takes 3.2 ms per step, close to the GPU's memory bandwidth, and the whole graphed decode step goes from 3.5 ms (contiguous) to 6.5 ms (paged). Decode attention is about two thirds of the step at these lengths, so roughly doubling its memory traffic hurts.
-- **Idle slots still cost.** The graphed decode step processes every slot, including slots waiting for blocks. With 4x the slots, requests wait for memory (peak 13, 25 or 45 out of 16, 32 or 64), but every step still computes and gathers all rows.
+**Separate passes: the gather eats the gain.** With the same slots, paging costs 11 to 20%: attention copies each slot's blocks every step (3.2 ms per step for 64 slots at 256 positions, close to the GPU's memory bandwidth). Extra concurrency wins only at the tightest budget (up to 1.13x).
 
-Paging wins only where memory is the binding constraint and the extra concurrency is cheap: the smallest budgets with 2x the slots (up to **1.15x** in fp16). The fixes are known and are the next steps: an attention kernel that reads through the block table instead of gathering (what vLLM's PagedAttention kernel, FlashAttention's `block_table` argument and FlexAttention do), and decode graphs captured per batch size so that only running requests are computed (as nano-vllm does).
+**Fused: paging is free, so its capacity turns into throughput.** With the Triton kernel the paged cache runs within 2 to 4% of the contiguous one at the same slots (no copy; the remaining cost is the block-table lookup), so the extra requests it fits pay off: **2.69x** the default engine in fp16 and **2.17x** in fp32 at a 5120-position budget, and 1.3 to 1.5x over fused contiguous in the same memory. Part of the fused gain applies to the contiguous cache too (1.2 to 2.1x): ragged attention (each request reads only its own length; outputs here range from 16 to 256 tokens) and prompts riding in the decode step instead of eager prefill passes (section 5).
+
+**Still not free: idle slots.** 4x the slots is slower than 2x in every block. With 4x, requests wait for memory (peak 13, 25 or 45 running), and every step is padded to a CUDA-graph bucket sized by the slot count, while the scheduler's Python work per step grows with the slot count.
 
 ![Paged KV cache, fp16](../benchmark_paged_fp16.png)
 

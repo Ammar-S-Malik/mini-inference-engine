@@ -7,6 +7,10 @@ between two of its tokens. With a token budget per step (max_batched_tokens),
 decodes go first and prompt chunks fill the rest, so running requests keep
 producing tokens while a long prompt is prefilled over several steps.
 
+Each budget runs twice: "separate" (chunks run as their own pass between graphed
+decode steps) and "fused" (decodes and chunks in ONE graphed pass with the Triton
+attention kernel, engine fused=True).
+
 Reports inter-token latency (ITL: every gap between consecutive tokens of a
 request), time to first token (TTFT) and throughput, for several budgets.
 
@@ -61,12 +65,12 @@ budgets = [None, 512, 256, 128, 64]
 loads = [0.5, 0.8]
 
 
-def engine(budget):
+def engine(budget, fused=False):
     # One engine at a time: each holds a full KV cache (1.2 GB in fp32) plus CUDA graphs, and
     # several at once can overflow GPU memory, which Windows "solves" by paging to system RAM.
     gc.collect()
     torch.cuda.empty_cache() if device == "cuda" else None
-    return Engine(model, SLOTS, MAX_LEN, max_batched_tokens=budget)  # graph capture: untimed
+    return Engine(model, SLOTS, MAX_LEN, max_batched_tokens=budget, fused=fused)  # graph capture: untimed
 
 
 # load: a fraction of the unchunked engine's capacity with everything waiting at t=0
@@ -79,29 +83,33 @@ print(f"{NAME} | {tag} | {SLOTS} slots | {R} requests, 25% with a {LONG_LEN}-tok
 
 arrivals = {load: poisson(load * capacity) for load in loads}
 results = {load: [] for load in loads}
-for b in budgets:
-    eng = engine(b)
-    for load in loads:
-        eng.run(requests(arrivals[load]))  # warmup
-        runs = [eng.run(requests(arrivals[load])) for _ in range(3)]
-        results[load].append((b, sorted(runs, key=lambda s: s["itl_p99"])[1]))  # median run by ITL p99
-    del eng
+for fused in (False, True):
+    for b in budgets:
+        eng = engine(b, fused)
+        for load in loads:
+            eng.run(requests(arrivals[load]))  # warmup
+            runs = [eng.run(requests(arrivals[load])) for _ in range(3)]
+            results[load].append((fused, b, sorted(runs, key=lambda s: s["itl_p99"])[1]))  # median by ITL p99
+        del eng
 
 for load in loads:
     print(f"\nload {load:.0%} ({load * capacity:.1f} req/s); times in ms")
-    print(f"{'budget':>7} | {'ITL p50':>7} | {'ITL p99':>7} | {'ITL max':>7} | {'TPOT p50':>8} | "
+    print(f"{'mode':>8} | {'budget':>7} | {'ITL p50':>7} | {'ITL p99':>7} | {'ITL max':>7} | {'TPOT p50':>8} | "
           f"{'TTFT p50':>8} | {'TTFT p99':>8} | {'tok/s':>5} | prefill passes")
-    print("-" * 94)
-    for b, s in results[load]:
+    print("-" * 105)
+    for fused, b, s in results[load]:
         ms = {k: v * 1000 for k, v in s.items() if k.startswith(("itl", "ttft", "tpot"))}
-        print(f"{str(b or 'none'):>7} | {ms['itl_p50']:>7.1f} | {ms['itl_p99']:>7.1f} | {ms['itl_max']:>7.1f} | "
+        print(f"{'fused' if fused else 'separate':>8} | {str(b or 'none'):>7} | {ms['itl_p50']:>7.1f} | {ms['itl_p99']:>7.1f} | {ms['itl_max']:>7.1f} | "
               f"{ms['tpot_p50']:>8.1f} | {ms['ttft_p50']:>8.0f} | {ms['ttft_p99']:>8.0f} | "
               f"{s['tok_per_s']:>5.0f} | {s['prefill_passes']}")
 
-rows = results[0.8]
-xs = list(range(len(rows)))
-save_chart(f"benchmark_chunked_{tag}.png", f"Chunked prefill at 80% load, {SLOTS} slots ({tag})",
-           "token budget per step (left = no chunking)", "milliseconds",
-           [("inter-token latency p99", "o-", xs, [s["itl_p99"] * 1000 for _, s in rows]),
-            ("time to first token p50", "s--", xs, [s["ttft_p50"] * 1000 for _, s in rows])],
-           xticks=(xs, [str(b or "none") for b, _ in rows]))
+xs = list(range(len(budgets)))
+sep = [s for f, _, s in results[0.8] if not f]
+fus = [s for f, _, s in results[0.8] if f]
+save_chart(f"benchmark_chunked_{tag}.png", f"Stalls with 700-token prompts at 80% load, {SLOTS} slots ({tag})",
+           "token budget per step (left = no chunking)", "gap between two tokens (ms)",
+           [("worst stall (ITL max), separate chunk passes", "s--", xs, [s["itl_max"] * 1000 for s in sep]),
+            ("ITL p99, separate chunk passes", "o--", xs, [s["itl_p99"] * 1000 for s in sep]),
+            ("worst stall (ITL max), fused pass", "s-", xs, [s["itl_max"] * 1000 for s in fus]),
+            ("ITL p99, fused pass", "o-", xs, [s["itl_p99"] * 1000 for s in fus])],
+           xticks=(xs, [str(b or "none") for b in budgets]))

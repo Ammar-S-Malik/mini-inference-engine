@@ -9,6 +9,29 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from paged_attention import flat_attention_torch, flat_attention_triton
+
+
+@dataclass
+class FlatMeta:
+    """Describes a flat batch of T tokens drawn from several sequences.
+
+    pos, tok_slot: (T,) each token's absolute position and slot (where its K/V goes).
+    qb_slot, qb_start, qb_len: (NQB,) query blocks for the Triton kernel; each covers
+    up to BLOCK_M consecutive tokens of one sequence (qb_len = 0: padding).
+    logit_idx: (L,) tokens whose logits are needed (the last token of each sequence).
+    backend: "triton" or "torch"; seqs: CPU list of (slot, first token, n, first pos),
+    used only by the torch backend.
+    """
+    pos: torch.Tensor
+    tok_slot: torch.Tensor
+    qb_slot: torch.Tensor
+    qb_start: torch.Tensor
+    qb_len: torch.Tensor
+    logit_idx: torch.Tensor
+    backend: str = "torch"
+    seqs: list = None
+
 
 @dataclass
 class GPT2Config:
@@ -123,6 +146,27 @@ class SlotKVCache:
         self.v[layer][self.slot_idx, :, self.lens] = v[:, :, 0]
         return self.k[layer][:, :, : self.kv_len], self.v[layer][:, :, : self.kv_len]
 
+    # ---- flat (fused) batches: see paged_attention.py ----
+    def write_flat(self, layer, slot, pos, k, v):
+        """slot, pos: (T,); k, v: (T, H, D)."""
+        self.k[layer][slot, :, pos] = k
+        self.v[layer][slot, :, pos] = v
+
+    def read_seq(self, layer, slot, n):
+        return self.k[layer][slot, :, :n], self.v[layer][slot, :, :n]
+
+    def kernel_view(self, layer):
+        """Each slot is one block of max_len positions: block_table[slot, 0] = slot."""
+        if not hasattr(self, "flat_table"):
+            self.flat_table = self.slot_idx[:, None].clone()
+        k = self.k[layer]
+        return k, self.v[layer], (k.stride(0), k.stride(2), k.stride(1)), self.flat_table, self.max_len
+
+    def pad_target(self, slots):
+        # Padding tokens write here. A request never writes or reads position
+        # max_len - 1 (prompt + max_new_tokens <= max_len), so this is never read.
+        return 0, self.max_len - 1
+
 
 class PagedKVCache:
     """Paged cache: keys/values live in fixed-size blocks drawn from one shared pool.
@@ -147,7 +191,8 @@ class PagedKVCache:
         self.block_size = block_size
         self.num_blocks = num_blocks
         self.max_blocks = -(-max_len // block_size)
-        self.block_table = torch.zeros(slots, self.max_blocks, dtype=torch.long, device=device)
+        # one extra all-null row: the target of padding tokens in fused batches
+        self.block_table = torch.zeros(slots + 1, self.max_blocks, dtype=torch.long, device=device)
         self.lens = torch.zeros(slots, dtype=torch.long, device=device)
         self.slot_idx = torch.arange(slots, device=device)
         self.kv_len = 1
@@ -185,6 +230,25 @@ class PagedKVCache:
         self._write(layer, self.slot_idx, self.lens[:, None], k, v)
         return self._read(layer, self.slot_idx, self.kv_len)
 
+    # ---- flat (fused) batches: see paged_attention.py ----
+    def write_flat(self, layer, slot, pos, k, v):
+        """slot, pos: (T,); k, v: (T, H, D)."""
+        blk = self.block_table[slot, pos // self.block_size]
+        off = pos % self.block_size
+        self.k[layer][blk, off] = k
+        self.v[layer][blk, off] = v
+
+    def read_seq(self, layer, slot, n):
+        k, v = self._read(layer, torch.tensor([slot], device=self.lens.device), n)
+        return k[0], v[0]
+
+    def kernel_view(self, layer):
+        k = self.k[layer]
+        return k, self.v[layer], (k.stride(0), k.stride(1), k.stride(2)), self.block_table, self.block_size
+
+    def pad_target(self, slots):
+        return slots, 0  # the extra block-table row: all entries point to the null block
+
 
 class Attention(nn.Module):
     def __init__(self, cfg: GPT2Config):
@@ -211,6 +275,21 @@ class Attention(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, T, C)
         return self.c_proj(out)
 
+    def forward_flat(self, x, layer_idx: int, cache, meta):
+        """x: (T, C), a flat batch of tokens from many sequences (see FlatMeta)."""
+        T, C = x.shape
+        H = self.n_head
+        q, k, v = self.c_attn(x).split(C, dim=1)
+        q, k, v = q.view(T, H, C // H), k.view(T, H, C // H), v.view(T, H, C // H)
+        cache.write_flat(layer_idx, meta.tok_slot, meta.pos, k, v)  # write first: tokens attend to themselves
+        if meta.backend == "triton":
+            kc, vc, strides, table, bs = cache.kernel_view(layer_idx)
+            out = flat_attention_triton(q, kc, vc, strides, table, bs, meta.pos,
+                                        meta.qb_slot, meta.qb_start, meta.qb_len)
+        else:
+            out = flat_attention_torch(q, cache, layer_idx, meta.seqs)
+        return self.c_proj(out.reshape(T, C))
+
 
 class MLP(nn.Module):
     def __init__(self, cfg: GPT2Config):
@@ -234,6 +313,10 @@ class Block(nn.Module):
         x = x + self.attn(self.ln_1(x), layer_idx, cache, mask, causal)
         x = x + self.mlp(self.ln_2(x))
         return x
+
+    def forward_flat(self, x, layer_idx: int, cache, meta):
+        x = x + self.attn.forward_flat(self.ln_1(x), layer_idx, cache, meta)
+        return x + self.mlp(self.ln_2(x))
 
 
 class GPT2(nn.Module):
@@ -351,6 +434,18 @@ class GPT2(nn.Module):
             x = block(x, i, cache, mask)
         x = self.ln_f(x)
         return F.linear(x, self.wte.weight)[:, 0, :]
+
+    def forward_flat(self, ids, cache, meta):
+        """One pass over a flat batch: decode tokens and prompt chunks of many sequences.
+
+        ids: (T,) token ids; meta (FlatMeta) gives each token's position and slot and
+        the query blocks for attention. Keys/values of every token are written to the
+        cache. Returns logits (L, vocab) for the tokens listed in meta.logit_idx.
+        """
+        x = self.wte(ids) + self.wpe(meta.pos)
+        for i, block in enumerate(self.h):
+            x = block.forward_flat(x, i, cache, meta)
+        return F.linear(self.ln_f(x[meta.logit_idx]), self.wte.weight)
 
 
 def load_gpt2(device: str = "cuda", dtype: torch.dtype = torch.float32) -> GPT2:

@@ -64,7 +64,10 @@ graphs = [False, True] if device == "cuda" else [False]
 modes = [(f"{p}", dict(policy=p)) for p in ("continuous", "static")]
 modes += [("chunked prefill (budget 6)", dict(max_batched_tokens=6)),
           ("paged KV (block 16)", dict(kv_blocks=40)),
-          ("paged + chunked", dict(kv_blocks=40, max_batched_tokens=6))]
+          ("paged + chunked", dict(kv_blocks=40, max_batched_tokens=6)),
+          ("fused (budget 6)", dict(fused=True, max_batched_tokens=6)),
+          ("fused paged (budget 6)", dict(fused=True, kv_blocks=40, max_batched_tokens=6)),
+          ("fused paged, whole prompts", dict(fused=True, kv_blocks=40))]
 ok = True
 for (label, kw), graph in [(m, g) for m in modes for g in graphs]:
     reqs = make_requests()

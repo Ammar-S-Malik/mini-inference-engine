@@ -1,6 +1,6 @@
 # MiniInfer
 
-A small LLM inference engine, written from scratch in PyTorch. It runs GPT-2 (124M) with a hand-written forward pass and the serving optimizations that production systems like vLLM are built on: KV caching, batching, continuous batching, CUDA graphs, chunked prefill and a paged KV cache. Every step is verified against HuggingFace and benchmarked against it fairly.
+A small LLM inference engine, written from scratch in PyTorch. It runs GPT-2 (124M) with a hand-written forward pass and the serving optimizations that production systems like vLLM are built on: KV caching, batching, continuous batching, CUDA graphs, chunked prefill, a paged KV cache, and vLLM-style fused steps with a custom Triton attention kernel that reads straight from the paged cache. Every step is verified against HuggingFace and benchmarked against it fairly.
 
 ## Results
 
@@ -12,8 +12,8 @@ NVIDIA RTX 5060, PyTorch 2.15 (CUDA 13.4), greedy decoding. "HF loop" is a hand-
 | Batched decoding, batch 64 | **23,692 tokens/s** aggregate (fp16), 8,633 (fp32): **3.1x** / 1.3x HF loop |
 | Continuous vs. static batching, same engine and kernels | **1.18x to 1.72x** useful throughput (1.36x to 1.57x on a 256-request run) |
 | Time to first token under load, continuous vs. static | **6 to 8 ms** vs. 177 to 792 ms (median) |
-| Chunked prefill, 700-token prompts under load (fp32) | worst token-to-token stall **61 → 22 ms** (budget 128), throughput within 4%, at the cost of slower first tokens; no gain in fp16 at this model size |
-| Paged KV cache, same memory | **2.8x** more concurrent requests; up to **1.15x** throughput when memory is tight, slower otherwise (gather overhead) |
+| Fused steps + chunked prefill, 700-token prompts under load | worst token-to-token stall **18.5 → 1.8 ms** (fp16) and **61 → 6.5 ms** (fp32); p99 time to first token 294 → 17 ms (fp16); throughput up 7 to 9% |
+| Paged KV cache + Triton kernel, same memory | **2.8x** more concurrent requests and **2.69x** throughput (fp16; 2.17x fp32) vs. the contiguous cache; paging itself costs 2 to 4% (was 11 to 20% with a block gather) |
 
 ![Continuous vs static batching](benchmark_engine_fp16.png)
 ![Aggregate throughput vs batch size (fp16)](benchmark_batch_fp16.png)
@@ -26,7 +26,7 @@ Each optimization is checked against a reference before it is benchmarked, in fp
 
 - `verify.py`: logits match HuggingFace GPT-2 (max difference ~6e-5 in fp32); greedy output matches HuggingFace token for token; the KV-cached loop equals the naive loop.
 - `verify_batch.py`: left-padded batches give the same tokens as generating each prompt alone.
-- `verify_engine.py`: the engine (continuous and static scheduling, chunked prefill, paged KV cache and both together, each eager and with CUDA graphs; 8 requests through 3 slots) matches single-sequence output. In fp16, differences are allowed only where two tokens are within rounding error of each other.
+- `verify_engine.py`: the engine (continuous and static scheduling, chunked prefill, paged KV cache and both together, fused steps with the Triton kernel on both caches, each eager and with CUDA graphs; 8 requests through 3 slots) matches single-sequence output. In fp16, differences are allowed only where two tokens are within rounding error of each other.
 - `tests/`: fast unit tests on a tiny random-weight model (CPU, a few seconds), including edge cases. They run on GitHub Actions on every push.
 
 ## Quick start (Windows PowerShell)
@@ -36,6 +36,7 @@ python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install torch --index-url https://download.pytorch.org/whl/cu128
 pip install transformers matplotlib pytest
+pip install triton-windows          # Triton on Windows, for fused=True (Linux: pip install triton)
 
 python -m pytest -q tests
 python verify.py
@@ -54,7 +55,8 @@ RTX 50-series (Blackwell) GPUs need a CUDA 12.8 or newer build of PyTorch. Teste
 |---|---|
 | `model.py` | GPT-2 architecture, four KV caches (including paged), slot prefill (whole or chunked) and decode, HuggingFace weight loader |
 | `generate.py` | Naive, KV-cached and left-padded batched reference loops |
-| `engine.py` | Batching engine: continuous or static scheduling, chunked prefill, paged KV block allocation, CUDA-graph decode, latency stats |
+| `engine.py` | Batching engine: continuous or static scheduling, chunked prefill, paged KV block allocation, CUDA-graph decode, fused steps, latency stats |
+| `paged_attention.py` | Triton attention kernel over flat batches that reads keys/values through the block table, plus its PyTorch reference |
 | `verify*.py` | Correctness checks against HuggingFace and the reference loops |
 | `tests/` | Fast unit tests (pytest) |
 | `benchmark*.py`, `bench_common.py` | Benchmarks, shared timing and HF baselines, charts |
@@ -68,11 +70,12 @@ RTX 50-series (Blackwell) GPUs need a CUDA 12.8 or newer build of PyTorch. Teste
 - [x] CUDA graphs for decode
 - [x] Chunked prefill (token budget per step, decodes first)
 - [x] Paged KV cache (block allocator, block tables)
-- [ ] Fuse prefill chunks into the decode pass
-- [ ] Paged attention kernel that reads through the block table (no gather)
+- [x] Fuse prefill chunks into the decode pass (one flat pass per step, CUDA-graphed by token bucket)
+- [x] Custom Triton attention kernel that reads through the block table (no gather)
+- [ ] Llama-style model (RoPE, RMSNorm, SwiGLU, grouped-query attention)
+- [ ] Sampling (temperature, top-p) and end-of-sequence stopping with block-by-block allocation
 - [ ] Speculative decoding
-- [ ] Custom Triton attention kernel
 
 ## Limitations
 
-Greedy decoding only, GPT-2 small only, one GPU. Prefill chunks run as separate passes between decode steps, so chunking pays off only when a prefill is much more expensive than a pass's fixed overhead (fp32 here, not fp16). The paged cache gathers blocks before attention, which costs more than its extra concurrency gains except under tight memory. Timings come from a desktop PC, so expect run-to-run noise of a few percent.
+Greedy decoding only, GPT-2 small only, one GPU. The fast paths (fused steps, the Triton kernel) are opt-in with `fused=True` and need Triton; the default engine keeps separate prefill passes and a block gather for the paged cache. Fused steps are padded up to a CUDA-graph token bucket, and with many more slots than running requests the per-step padding and Python work start to cost (see the paged benchmark). Timings come from a desktop PC, so expect run-to-run noise of a few percent.

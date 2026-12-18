@@ -174,3 +174,97 @@ def test_engine_rejects_bad_chunk_and_pool_settings(model):
     with pytest.raises(ValueError):  # needs ceil((30 + 2 - 1) / 4) = 8 blocks, pool has 5
         Engine(model, max_slots=1, max_len=64, cuda_graph=False, kv_blocks=5, block_size=4).run(
             [Request(0, prompt(0, 30), 2)])
+
+
+# ---- fused steps and the Triton attention kernel ---------------------------------------
+from model import FlatMeta, PagedKVCache, SlotKVCache  # noqa: E402
+from paged_attention import BLOCK_M, HAS_TRITON  # noqa: E402
+
+needs_triton = pytest.mark.skipif(not (HAS_TRITON and torch.cuda.is_available()), reason="needs triton + CUDA")
+
+
+def flat_case(cache, seqs, H, D, dtype):
+    """Random q for a flat batch; seqs = [(slot, p0, n)]. Fills the cache with random K/V first."""
+    torch.manual_seed(1)
+    T = sum(n for _, _, n in seqs)
+    for layer_k, layer_v in zip(cache.k, cache.v):
+        layer_k.normal_(), layer_v.normal_()
+    q = torch.randn(T, 3 * H, D, device="cuda", dtype=dtype)[:, :H]  # strided like the real split
+    pos, slot, qb, ref, t = [], [], [], [], 0
+    for s, p0, n in seqs:
+        pos += range(p0, p0 + n)
+        slot += [s] * n
+        qb += [(s, t + o, min(BLOCK_M, n - o)) for o in range(0, n, BLOCK_M)]
+        ref.append((s, t, n, p0))
+        t += n
+    qb.append((0, 0, 0))  # a padding block must be skipped
+    c = lambda xs: torch.tensor(xs, device="cuda")  # noqa: E731
+    meta = FlatMeta(c(pos), c(slot), c([b[0] for b in qb]), c([b[1] for b in qb]), c([b[2] for b in qb]),
+                    c([0]), "triton", ref)
+    return q, meta
+
+
+@needs_triton
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("kind", ["slot", "paged"])
+@pytest.mark.parametrize("D", [8, 64])
+def test_triton_kernel_matches_torch(dtype, kind, D):
+    from paged_attention import flat_attention_torch, flat_attention_triton
+    H, max_len = 3, 160
+    if kind == "slot":
+        cache = SlotKVCache(1, 4, H, max_len, D, "cuda", dtype)
+    else:
+        cache = PagedKVCache(1, 4, H, max_len, D, "cuda", dtype, num_blocks=100, block_size=4)
+        perm = torch.randperm(100, device="cuda")[:80] + 1  # scattered, non-contiguous blocks
+        cache.block_table[:4, :20] = perm.view(4, 20)
+    # decodes at odd positions, a chunk continuing a prompt, a fresh prompt, a 1-token chunk
+    seqs = [(0, 37, 1), (1, 3, 1), (2, 20, 45), (3, 0, 33)]
+    q, meta = flat_case(cache, seqs, H, D, dtype)
+    kc, vc, strides, table, bs = cache.kernel_view(0)
+    out = flat_attention_triton(q, kc, vc, strides, table, bs, meta.pos, meta.qb_slot, meta.qb_start, meta.qb_len)
+    ref = flat_attention_torch(q, cache, 0, meta.seqs)
+    tol = 1e-5 if dtype == torch.float32 else 2e-3
+    torch.testing.assert_close(out, ref, atol=tol, rtol=tol)
+
+
+def fused_backends(model):
+    out = ["torch"]
+    if dev(model).type == "cuda" and HAS_TRITON:
+        out.append("triton")
+    return out
+
+
+@pytest.mark.parametrize("policy", ["continuous", "static"])
+@pytest.mark.parametrize("budget", [None, 4, 7, 16, 64])
+@pytest.mark.parametrize("paged", [False, True])
+def test_fused_matches_alone(model, policy, budget, paged):
+    for backend in fused_backends(model):
+        for graph in ([False, True] if backend == "triton" else [False]):
+            reqs = long_requests(arrival_gap=0.0005)
+            kw = dict(kv_blocks=60, block_size=4) if paged else {}
+            stats = Engine(model, max_slots=3, max_len=110, policy=policy, cuda_graph=graph, fused=True,
+                           attn_backend=backend, max_batched_tokens=budget, **kw).run(reqs)
+            for r in reqs:
+                assert r.tokens == alone(model, r.prompt_ids, r.max_new_tokens), \
+                    f"request {r.rid} ({backend}, graph={graph})"
+            if budget is not None and budget < max(PLEN):
+                assert stats["prefill_passes"] > 1
+
+
+def test_fused_small_pool_and_one_token_outputs(model):
+    reqs = [Request(i, prompt(i, p), n) for i, (p, n) in enumerate(zip(PLEN, [1, 3, 1, 8, 1, 2, 5]))]
+    for backend in fused_backends(model):
+        for r in reqs:
+            r.tokens = []
+        Engine(model, max_slots=4, max_len=110, cuda_graph=backend == "triton", fused=True,
+               attn_backend=backend, max_batched_tokens=10, kv_blocks=14, block_size=4).run(reqs)
+        for r in reqs:
+            assert r.tokens == alone(model, r.prompt_ids, r.max_new_tokens), f"request {r.rid} ({backend})"
+
+
+def test_fused_rejects_bad_backend(model):
+    with pytest.raises(ValueError):
+        Engine(model, max_slots=2, max_len=32, cuda_graph=False, fused=True, attn_backend="flash")
+    if dev(model).type == "cpu":
+        with pytest.raises(ValueError):
+            Engine(model, max_slots=2, max_len=32, cuda_graph=False, fused=True, attn_backend="triton")

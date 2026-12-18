@@ -9,6 +9,8 @@ Every row uses the same KV memory (`budget` positions per layer). Rows:
   * contiguous: budget / max_len slots.
   * paged, same slots: isolates the cost of paging (gathering blocks each step).
   * paged, more slots: what the freed memory buys.
+Each runs twice: "separate" (graphed decode steps, SDPA over a gathered copy for
+paged) and "fused" (engine fused=True: the Triton kernel reads blocks in place).
 Workload: the mixed-length workload of benchmark_engine.py, all requests waiting at t=0.
 
 Usage:  python benchmark_paged.py            (fp32)
@@ -54,23 +56,30 @@ for slots_c in [4, 8, 16]:
     budget = slots_c * MAX_LEN  # KV positions (per layer) both caches may use
     blocks = budget // BLOCK
     print(f"\nKV budget {budget} positions per layer ({slots_c} contiguous slots = {blocks} paged blocks)")
-    print(f"{'cache':>10} | {'slots':>5} | {'KV MB':>6} | {'peak running':>12} | {'tok/s':>6} | vs contiguous")
-    print("-" * 68)
+    print(f"{'mode':>8} | {'cache':>10} | {'slots':>5} | {'KV MB':>6} | {'peak running':>12} | {'tok/s':>6} | vs contiguous")
+    print("-" * 79)
     rows = []
-    for name, slots, kw in [("contiguous", slots_c, {})] + [
-            ("paged", s, dict(kv_blocks=blocks, block_size=BLOCK)) for s in (slots_c, 2 * slots_c, 4 * slots_c)]:
+    configs = [("contiguous", slots_c, {})] + [
+        ("paged", s, dict(kv_blocks=blocks, block_size=BLOCK)) for s in (slots_c, 2 * slots_c, 4 * slots_c)]
+    for fused, (name, slots, kw) in [(f, c) for f in (False, True) for c in configs]:
         gc.collect()
         torch.cuda.empty_cache() if device == "cuda" else None
-        eng = Engine(model, slots, MAX_LEN, **kw)
+        eng = Engine(model, slots, MAX_LEN, fused=fused, **kw)
         s = run(eng)
         mb = eng.cache.bytes() / 2**20
-        rows.append((name, slots, s["tok_per_s"]))
-        print(f"{name:>10} | {slots:>5} | {mb:>6.0f} | {s['peak_running']:>12} | {useful / s['seconds']:>6.0f} | "
-              f"{rows[0][2] and s['tok_per_s'] / rows[0][2]:>9.2f}x")
+        rows.append((fused, name, slots, s["tok_per_s"]))
+        print(f"{'fused' if fused else 'separate':>8} | {name:>10} | {slots:>5} | {mb:>6.0f} | {s['peak_running']:>12} | {useful / s['seconds']:>6.0f} | "
+              f"{s['tok_per_s'] / rows[0][3]:>9.2f}x")
         del eng
     if slots_c == 16:
-        xs = [r[1] for r in rows[1:]]
+        paged = lambda f: [r for r in rows if r[0] == f and r[1] == "paged"]  # noqa: E731
+        contig = lambda f: [r for r in rows if r[0] == f and r[1] == "contiguous"][0][3]  # noqa: E731
+        xs = [r[2] for r in paged(False)]
         save_chart(f"benchmark_paged_{tag}.png", f"Same KV memory ({budget} positions), {R} requests ({tag})",
                    "max slots (concurrent requests)", "useful tokens / second",
-                   [(f"{NAME} paged KV ({blocks} blocks of {BLOCK})", "o-", xs, [r[2] for r in rows[1:]]),
-                    (f"{NAME} contiguous KV ({slots_c} slots)", "s--", xs, [rows[0][2]] * len(xs))], logx=True)
+                   [(f"paged ({blocks} blocks of {BLOCK}), fused + Triton kernel", "o-", xs,
+                     [r[3] for r in paged(True)]),
+                    ("paged, separate (gather + SDPA)", "o--", xs, [r[3] for r in paged(False)]),
+                    (f"contiguous ({slots_c} slots), fused", "s-", xs, [contig(True)] * len(xs)),
+                    (f"contiguous ({slots_c} slots), separate", "s--", xs, [contig(False)] * len(xs))],
+                   logx=True)

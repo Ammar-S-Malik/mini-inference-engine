@@ -56,9 +56,9 @@ With `max_batched_tokens=B` the engine works like the token-budget schedulers of
 
 A chunk that is not a prompt's first one attends to the earlier chunks already in the cache. `prefill_slots(..., starts, kv_len)` handles this: row *i* writes its keys at positions `starts[i] ..` and each query at absolute position *p* sees keys `0..p`. Right padding past the end of the cache is clamped onto its last position; no real token of the chunk is ever there, because every request leaves room for at least one generated token. Requests still being prefilled sit in their slot with `act = 0`, so the decode graph's writes for them land at their current length, where the next chunk overwrites them.
 
-**How this differs from vLLM.** vLLM and Sarathi run the decode tokens and the prefill chunks in **one** forward pass, using variable-length FlashAttention kernels, so a chunk shares the weight loads of the decode step ("piggybacking"). Here a chunk is a separate eager pass between graphed decode steps, which keeps the decode CUDA graphs but costs a full pass of launch overhead per chunk. [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) also keeps prefill and decode in separate steps, and only chunks the first prompt of a batch.
+**Separate passes (the default).** By default a chunk is a separate eager pass between graphed decode steps, which keeps the decode CUDA graphs but costs a full pass of launch overhead per chunk. [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) also keeps prefill and decode in separate steps, and only chunks the first prompt of a batch. A pass costs a fixed overhead (Python and a few hundred kernel launches, about 4 ms here) plus the real compute per token, so this helps only when a long prompt's compute is much larger than that overhead. For GPT-2 small in fp16 a 700-token prefill costs about 6 ms, so separate chunk passes cannot shorten stalls and only add passes (see [BENCHMARKS.md](BENCHMARKS.md#5-chunked-prefill-benchmark_chunkedpy)).
 
-**When it pays off.** A pass costs a fixed overhead (Python and a few hundred kernel launches, about 4 ms here) plus the real compute per token. Chunking trades more passes for shorter ones, so it helps only when a long prompt's compute is much larger than that fixed overhead. For GPT-2 small in fp16 on this GPU, a 700-token prefill costs about 6 ms, barely more than the overhead, so chunking cannot shorten stalls and only adds passes (see [BENCHMARKS.md](BENCHMARKS.md#5-chunked-prefill-benchmark_chunkedpy)). The technique is built for larger models and longer prompts, where a prefill takes hundreds of milliseconds.
+**Fused passes (`fused=True`).** vLLM and Sarathi instead run the decode tokens and the prefill chunks in **one** forward pass, so a chunk shares the weight loads and the launch overhead of the decode step ("piggybacking"). The engine does this too with `fused=True`; see [Fused steps](#fused-steps-and-the-triton-attention-kernel).
 
 ## Paged KV cache
 
@@ -68,7 +68,37 @@ The slot cache reserves `max_len` positions for every slot. With a mixed workloa
 
 - **Allocation.** The engine owns a free list of block ids. Admission is FIFO: the request at the head of the queue is admitted only when a slot **and** its blocks are free. A request reserves `ceil((prompt + max_new_tokens - 1) / 16)` blocks up front, and returns them when it finishes. vLLM and nano-vllm instead allocate one block at a time as a sequence grows, and **preempt** a request (free its blocks and recompute it later) when the pool runs dry; they must, because a request can stop early at an end-of-sequence token, so its final length is unknown. This engine always generates exactly `max_new_tokens`, so the up-front reservation is exact: it wastes nothing beyond the last partial block and never needs preemption.
 - **Null block.** Block 0 is reserved and never allocated. Unused table entries point to it, so every gather stays in bounds, and writes that do not matter (idle slots in the graphed decode step, padding in a prefill chunk) land there. Positions read from it are always masked.
-- **Layout and attention.** The pool is `(blocks, 16, heads, head_dim)` per layer, so gathering a slot's blocks reshapes to `(positions, heads, head_dim)` without a further copy. Attention gathers each slot's blocks into a contiguous tensor and calls SDPA. This is simple and works inside CUDA graphs (the block table is a GPU tensor read by the captured step), but it copies the keys and values each step. Production engines avoid the copy with kernels that read through the block table directly (vLLM's PagedAttention kernel, FlashAttention's `block_table` argument, [FlexAttention](https://pytorch.org/blog/flexattention-for-inference/)); that is the next step (see the roadmap).
+- **Layout and attention.** The pool is `(blocks, 16, heads, head_dim)` per layer, so gathering a slot's blocks reshapes to `(positions, heads, head_dim)` without a further copy. In the default (separate-pass) engine, attention gathers each slot's blocks into a contiguous tensor and calls SDPA. This is simple and works inside CUDA graphs (the block table is a GPU tensor read by the captured step), but it copies the keys and values each step: 3.2 ms per step at 64 slots of 256 positions, close to this GPU's memory bandwidth. Production engines avoid the copy with kernels that read through the block table directly (vLLM's PagedAttention kernel, FlashAttention's `block_table` argument, [FlexAttention](https://pytorch.org/blog/flexattention-for-inference/)). With `fused=True` this engine does too, with its own Triton kernel (next section).
+- **Padding row.** The block table has one extra all-null row; padding tokens of a fused pass write through it into the null block.
+
+## Fused steps and the Triton attention kernel
+
+With `fused=True` every engine step is **one** forward pass over a flat batch of tokens: one token for each decoding request, followed by that step's prompt chunks (or whole prompts without a budget). This is the batch layout of vLLM V1. `GPT2.forward_flat` runs the pass: linear layers, layer norms and the MLP see a plain `(tokens, 768)` matrix, so mixing decodes and prompt tokens costs nothing there; only attention must know which tokens belong together. Only the last token of each sequence goes through the LM head.
+
+**Attention kernel (`paged_attention.py`).** Attention over a flat batch is variable-length: each token attends to its own sequence's cached keys up to its own position. The Triton kernel follows the design of vLLM's unified Triton attention kernel ([vLLM blog](https://vllm.ai/blog/vllm-triton-backend-deep-dive), [PyTorch blog](https://pytorch.org/blog/enabling-vllm-v1-on-amd-gpus-with-triton/)):
+
+- **Grid.** One program per (query block, head). A query block is up to 16 consecutive tokens of **one** sequence: a decode is one block with one row, a 256-token chunk is 16 blocks. The engine builds the block list on the CPU (vLLM finds each block's sequence with a binary search on the GPU instead).
+- **Keys straight from the cache.** The program walks its sequence's keys 32 at a time. For each key position it looks up the physical block in the block table and loads keys and values from there, so nothing is gathered into a temporary copy. Scores use an online softmax (FlashAttention style: running max and sum in fp32), so the kernel never materializes the score matrix.
+- **Causal masking.** Each query row carries its absolute position *p* and sees keys `0..p`. This one rule covers decodes, first chunks and later chunks (which see earlier chunks already in the cache). The loop stops at the block's largest position.
+- **One kernel for both caches.** The slot cache is described as one block of `max_len` positions per slot (`block_table[slot, 0] = slot`), with its own strides, so the same kernel reads either cache.
+- **fp32.** For fp32 models the kernel's matrix products use exact fp32 (`input_precision="ieee"`); Triton otherwise defaults to TF32, which would change outputs.
+
+`flat_attention_torch` computes the same thing with one SDPA call per sequence; it is the CPU path and the reference the kernel is tested against.
+
+**CUDA graphs for fused passes.** Graph shapes are fixed, so passes are captured per **token bucket**: the number of slots (every request decoding), doubling up to 256 tokens, then every 128 up to the step budget. A step is padded up to the smallest bucket that fits. Padding tokens write into a harmless place (the null block, or position `max_len - 1` of the slot cache, which no request reads), their query blocks have length 0 so the kernel skips them, and their logits go to a spare row. Because the kernel reads every length from GPU memory, the attention length needs no buckets of its own. Every step, prefill included, is a single graph replay: one host-to-device copy of the step's small index vector, one launch, one sync to read the tokens.
+
+**What it buys** (one step, GPT-2 small, RTX 5060, 256 cached positions per request):
+
+| Step | fp16 | fp32 |
+|---|---|---|
+| 16 decodes, graphed SDPA step (default engine) | 1.73 ms | 4.73 ms |
+| 16 decodes, fused step | 1.39 ms | 4.01 ms |
+| 64 decodes, paged cache, gather + SDPA | 6.43 ms | 17.13 ms |
+| 64 decodes, paged cache, fused step (Triton kernel) | 2.82 ms | 8.64 ms |
+| 16 decodes + a 256-token chunk, separate passes | 1.73 + 4.61 ms | 4.73 + 7.96 ms |
+| 16 decodes + a 256-token chunk, one fused step | 2.98 ms | 11.18 ms |
+
+With the kernel, the paged cache costs nothing over the contiguous one (2.82 vs 2.77 ms at 64 slots in fp16), and a 256-token chunk adds about 1.6 ms to a decode step instead of a 4.6 ms pass of its own. End-to-end results are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## CUDA graphs
 
@@ -78,16 +108,17 @@ A graph has fixed shapes, but the number of keys to attend over grows every step
 
 ## How correctness is checked
 
-Every optimization has a test that compares its output with a simpler reference: the model against HuggingFace, the cached loop against the naive loop, left-padded batching against one-at-a-time generation, and the engine (both policies, chunked prefill, the paged cache and both together, each eager and with CUDA graphs) against one-at-a-time generation. The unit tests push the edge cases further: one-token prefill chunks, one-position blocks, and a block pool so small that requests queue for memory. Each `verify*.py` script runs in fp32 and `--fp16`.
+Every optimization has a test that compares its output with a simpler reference: the model against HuggingFace, the cached loop against the naive loop, left-padded batching against one-at-a-time generation, and the engine (both policies, chunked prefill, the paged cache and both together, fused steps on both caches, each eager and with CUDA graphs) against one-at-a-time generation. The Triton kernel is also compared directly with the PyTorch reference on both caches, in fp32 and fp16, with scattered blocks and a padding query block. The unit tests push the edge cases further: one-token prefill chunks, one-position blocks, and a block pool so small that requests queue for memory. Each `verify*.py` script runs in fp32 and `--fp16`.
 
-In fp32 every output must match token for token. In fp16, two candidate tokens can be within one rounding step of each other (0.0625 at a logit of about 100), and a different but correct kernel (for example a padded batched prefill instead of a single-prompt flash kernel) can flip the greedy choice. `verify_engine.py --fp16` therefore accepts a mismatch only when, at the first differing token, the reference model itself rates the two tokens within 0.125 of each other. Any other divergence fails.
+In fp32 every output must match token for token. In fp16, two candidate tokens can be within one rounding step of each other (0.0625 at a logit of about 100), and a different but correct kernel (for example a padded batched prefill instead of a single-prompt flash kernel) can flip the greedy choice. `verify_engine.py --fp16` therefore accepts a mismatch only when, at the first differing token, the reference model itself rates the two tokens within 0.125 of each other. Any other divergence fails. The fused modes hit two or three such ties on the verify prompts where the other modes hit one, because the Triton kernel rounds differently from SDPA (it multiplies the fp16 probabilities by the values, as FlashAttention does); in fp32 every mode matches exactly.
 
 `tests/test_engine.py` runs the same comparisons on a tiny random-weight model in a few seconds, on CPU and (if present) GPU, plus the edge cases above. GitHub Actions runs it on CPU on every push.
 
 ## Known limitations and next steps
 
-- Prefill chunks run as separate eager passes. Running them in the same forward pass as the decode tokens (as vLLM and Sarathi-Serve do), or capturing chunk passes in CUDA graphs, would make chunking pay off at this model size.
-- Paged attention gathers each slot's blocks into a contiguous tensor every step. A kernel that reads through the block table (Triton, or FlexAttention) would remove that copy.
+- Fused passes are padded up to a token bucket, so a step just past a bucket wastes up to 128 tokens of compute (or doubles a small step). vLLM pads the same way for its graphs; finer buckets trade capture time and memory for less padding.
+- The Triton kernel uses one query block per 16 tokens of one sequence, so a decode uses 1 of 16 rows of each matrix product. It is memory-bound either way at this size, but a split-KV (flash-decoding) variant would help long contexts at small batch, as vLLM's 3D kernel does.
+- Fused mode needs Triton on CUDA (on Windows, the `triton-windows` package); without it, fused steps fall back to the PyTorch reference, which cannot be graphed.
 - No prefix caching: identical prompt prefixes are not shared between requests. Paged blocks make this possible (vLLM and nano-vllm hash full blocks to find shared prefixes).
 - The scheduler loop is Python and syncs with the GPU once per step to read the new tokens.
 - Speculative decoding (draft with a small model, verify with GPT-2) would cut single-request latency.
