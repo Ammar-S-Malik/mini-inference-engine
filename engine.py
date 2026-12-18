@@ -128,8 +128,14 @@ class Engine:
             )
 
     @torch.no_grad()
-    def run(self, requests):
-        """Serve all requests; returns stats. Requests are mutated in place."""
+    def run(self, requests, on_step=None):
+        """Serve all requests; returns stats. Requests are mutated in place.
+
+        on_step, if given, is called as on_step(t, kind, slots) after every prefill
+        ("prefill") and decode ("decode"), before finished requests are retired.
+        `slots` is the live slot -> Request list (None = free); it is for tracing
+        (demo_record.py) and adds a little Python overhead per step.
+        """
         for r in requests:
             self._validate(r)
         S = self.S
@@ -172,6 +178,8 @@ class Engine:
                         n_active += 1
                         if r.max_new_tokens == 1:
                             done.append(s)
+                    if on_step:
+                        on_step(t, "prefill", slots)
                     if done:
                         retire(done, t)
             if n_active == 0:
@@ -195,6 +203,8 @@ class Engine:
                 r.tokens.append(out[s])
                 if len(r.tokens) >= r.max_new_tokens:
                     done.append(s)
+            if on_step:
+                on_step(t, "decode", slots)
             if done:
                 retire(done, t)
 
