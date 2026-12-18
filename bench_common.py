@@ -92,8 +92,8 @@ def check_hf_loop(hf, enc, n, pad_id):
         print(f"  note: HF loop and HF generate() differ ({agree:.1%} of tokens agree)")
 
 
-def save_chart(path, title, xlabel, ylabel, series, logx=False):
-    """series: list of (label, style, xs, ys)."""
+def save_chart(path, title, xlabel, ylabel, series, logx=False, xticks=None):
+    """series: list of (label, style, xs, ys). xticks: optional (positions, labels)."""
     try:
         import matplotlib
 
@@ -105,6 +105,8 @@ def save_chart(path, title, xlabel, ylabel, series, logx=False):
             plt.plot(xs, ys, style, label=label)
         if logx:
             plt.xscale("log", base=2)
+        if xticks:
+            plt.xticks(*xticks)
         plt.xlabel(xlabel)
         plt.ylabel(ylabel)
         plt.title(title)

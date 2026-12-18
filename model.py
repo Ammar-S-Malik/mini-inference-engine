@@ -84,8 +84,11 @@ class SlotKVCache:
     Buffers are zero-initialised: masked-out positions must hold finite values.
 
     Two write modes:
-      * prefill (`prefill_slots` is set): k, v are (n, H, T, D) for n prompts,
-        written into the slots listed in `prefill_slots` at positions 0..T-1.
+      * prefill (`prefill` is set to (slots, pos, kv_len)): k, v are (n, H, T, D)
+        for n prompt chunks. Row i is written into slot slots[i] at positions
+        pos[i] (pos=None means 0..T-1). With kv_len=None the chunks are whole
+        prompts and attend only to themselves; otherwise each row attends over
+        the first kv_len cached positions of its slot (earlier chunks + this one).
       * decode: k, v are (slots, H, 1, D); slot i writes at position lens[i].
         Every index lives on the GPU, so a CUDA graph can capture this step.
     """
@@ -98,17 +101,89 @@ class SlotKVCache:
         self.slot_idx = torch.arange(slots, device=device)
         self.kv_len = 1  # how many key positions this decode step attends over
         self.max_len = max_len
-        self.prefill_slots = None
+        self.prefill = None
+
+    def bytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in self.k + self.v)
 
     def update(self, layer: int, k: torch.Tensor, v: torch.Tensor):
-        if self.prefill_slots is not None:  # prompts attend only to themselves
-            T = k.size(2)
-            self.k[layer][self.prefill_slots, :, :T] = k
-            self.v[layer][self.prefill_slots, :, :T] = v
-            return k, v
+        if self.prefill is not None:
+            slots, pos, kv_len = self.prefill
+            if pos is None:  # whole prompts from position 0: plain slice write
+                T = k.size(2)
+                self.k[layer][slots, :, :T] = k
+                self.v[layer][slots, :, :T] = v
+            else:  # (n, T, H, D) at [slot, :, position]
+                self.k[layer][slots[:, None], :, pos] = k.transpose(1, 2)
+                self.v[layer][slots[:, None], :, pos] = v.transpose(1, 2)
+            if kv_len is None:  # prompts attend only to themselves
+                return k, v
+            return self.k[layer][slots, :, :kv_len], self.v[layer][slots, :, :kv_len]
         self.k[layer][self.slot_idx, :, self.lens] = k[:, :, 0]  # each slot writes at its own position
         self.v[layer][self.slot_idx, :, self.lens] = v[:, :, 0]
         return self.k[layer][:, :, : self.kv_len], self.v[layer][:, :, : self.kv_len]
+
+
+class PagedKVCache:
+    """Paged cache: keys/values live in fixed-size blocks drawn from one shared pool.
+
+    Instead of reserving max_len positions per slot, each sequence gets only the
+    blocks it needs; `block_table[slot, j]` is the pool block holding the slot's
+    positions j*block_size .. (j+1)*block_size - 1. Block 0 is a reserved "null"
+    block: unused table entries point to it, so every gather stays in bounds and
+    stray writes (padding, idle slots) land somewhere harmless. Positions read
+    from it are always masked out.
+
+    Pool layout is (blocks, block_size, H, D) so a gather of a slot's blocks
+    reshapes to (n, positions, H, D) without a copy. Same interface as
+    SlotKVCache; the engine owns block allocation and fills `block_table`.
+    All indexing happens on the GPU, so the decode step is CUDA-graph capturable.
+    """
+
+    def __init__(self, n_layer, slots, n_head, max_len, head_dim, device, dtype, num_blocks, block_size):
+        shape = (num_blocks + 1, block_size, n_head, head_dim)  # +1: block 0 is the null block
+        self.k = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(n_layer)]
+        self.v = [torch.zeros(shape, device=device, dtype=dtype) for _ in range(n_layer)]
+        self.block_size = block_size
+        self.num_blocks = num_blocks
+        self.max_blocks = -(-max_len // block_size)
+        self.block_table = torch.zeros(slots, self.max_blocks, dtype=torch.long, device=device)
+        self.lens = torch.zeros(slots, dtype=torch.long, device=device)
+        self.slot_idx = torch.arange(slots, device=device)
+        self.kv_len = 1
+        self.max_len = max_len
+        self.prefill = None
+
+    def bytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in self.k + self.v)
+
+    def _write(self, layer, slots, pos, k, v):
+        """slots (n,), pos (n, T) absolute positions, k/v (n, H, T, D)."""
+        blk = self.block_table[slots[:, None], pos // self.block_size]
+        off = pos % self.block_size
+        self.k[layer][blk, off] = k.transpose(1, 2)  # (n, T, H, D)
+        self.v[layer][blk, off] = v.transpose(1, 2)
+
+    def _read(self, layer, slots, kv_len):
+        """First kv_len positions of each slot as (n, H, kv_len, D)."""
+        nb = -(-kv_len // self.block_size)
+        blk = self.block_table[slots, :nb]  # (n, nb)
+        n = blk.size(0)
+        k = self.k[layer][blk].view(n, nb * self.block_size, *self.k[layer].shape[2:])
+        v = self.v[layer][blk].view(n, nb * self.block_size, *self.v[layer].shape[2:])
+        return k[:, :kv_len].transpose(1, 2), v[:, :kv_len].transpose(1, 2)
+
+    def update(self, layer: int, k: torch.Tensor, v: torch.Tensor):
+        if self.prefill is not None:
+            slots, pos, kv_len = self.prefill
+            if pos is None:
+                pos = torch.arange(k.size(2), device=k.device)[None].expand(k.size(0), -1)
+            self._write(layer, slots, pos, k, v)
+            if kv_len is None:
+                return k, v
+            return self._read(layer, slots, kv_len)
+        self._write(layer, self.slot_idx, self.lens[:, None], k, v)
+        return self._read(layer, self.slot_idx, self.kv_len)
 
 
 class Attention(nn.Module):
@@ -214,34 +289,48 @@ class GPT2(nn.Module):
         x = self.ln_f(x)
         return F.linear(x, self.wte.weight)  # lm_head is tied to wte
 
-    def prefill_slots(self, ids, prompt_lens, cache, slots):
-        """Prefill several prompts in one pass, writing their KV straight into `slots`.
+    def prefill_slots(self, ids, prompt_lens, cache, slots, starts=None, kv_len=None):
+        """Prefill several prompts (or prompt chunks) in one pass, writing KV straight into `slots`.
 
-        ids: (n, T) RIGHT-padded prompts; prompt_lens: (n,) real lengths;
-        slots: (n,) target slot of each prompt (both on the model's device).
+        ids: (n, T) RIGHT-padded token chunks; prompt_lens: (n,) real chunk lengths;
+        slots: (n,) target slot of each chunk (all on the model's device).
+        starts: None for whole prompts from position 0, else (n,) the position of
+        each chunk's first token; earlier positions must already be in the cache
+        (chunked prefill). kv_len (int, with starts) = max(starts + prompt_lens).
         Right padding keeps every real token at its natural position, and the
-        padded keys land at or past lens[slot], where decode never looks.
-        Returns the logits of each prompt's last real token: (n, vocab).
+        padded keys land at or past the chunk's end, where nothing reads them
+        before they are overwritten.
+        Returns the logits of each chunk's last real token: (n, vocab).
         """
         n, T = ids.shape
         assert T <= cache.max_len and T <= self.cfg.n_ctx, "prompt longer than cache / context"
         dev = ids.device
-        pos = torch.arange(T, device=dev)
-        if n == 1:
-            mask, causal = None, True  # no padding: fused causal kernel
+        ar = torch.arange(T, device=dev)
+        if starts is None:
+            pos, write_pos = ar, None
+            if n == 1:
+                mask, causal = None, True  # no padding: fused causal kernel
+            else:
+                causal = False
+                key_ok = ar[None, :] < prompt_lens[:, None]  # (n, T)
+                # a padded query row still sees key 0, so no row is ever fully masked
+                mask = torch.ones(T, T, dtype=torch.bool, device=dev).tril()[None, None] & key_ok[:, None, None, :]
         else:
             causal = False
-            key_ok = pos[None, :] < prompt_lens[:, None]  # (n, T)
-            # a padded query row still sees key 0, so no row is ever fully masked
-            mask = torch.ones(T, T, dtype=torch.bool, device=dev).tril()[None, None] & key_ok[:, None, None, :]
-        cache.prefill_slots = slots
+            qpos = starts[:, None] + ar  # (n, T) absolute position of every query
+            # Padding past the end of the cache is clamped onto its last position, which a
+            # real token of this chunk never occupies (requests leave room for >= 1 new token).
+            pos = write_pos = qpos.clamp(max=cache.max_len - 1)
+            # query at position p sees keys 0..p: earlier chunks (already cached) and itself
+            mask = (torch.arange(kv_len, device=dev)[None, None, :] <= qpos[:, :, None])[:, None]
+        cache.prefill = (slots, write_pos, None if starts is None else kv_len)
         try:
             x = self.wte(ids) + self.wpe(pos)
             for i, block in enumerate(self.h):
                 x = block(x, i, cache, mask, causal)
         finally:
-            cache.prefill_slots = None
-        cache.lens[slots] = prompt_lens
+            cache.prefill = None
+        cache.lens[slots] = prompt_lens if starts is None else starts + prompt_lens
         x = x[torch.arange(n, device=dev), prompt_lens - 1]  # only the last real token needs logits
         return F.linear(self.ln_f(x), self.wte.weight)
 

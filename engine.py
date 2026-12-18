@@ -9,6 +9,15 @@ policies run exactly the same kernels, so comparing them isolates scheduling.
 
 On CUDA the decode step is captured in CUDA graphs (one per attention-length
 bucket), which removes the per-kernel launch overhead that dominates small batches.
+
+Chunked prefill (max_batched_tokens): every step spends a token budget, decodes
+first (one token per running request), then prompt chunks fill what is left, as
+in Sarathi-Serve and vLLM V1. A long prompt is prefilled over several steps and
+running requests keep decoding in between, instead of stalling for the whole prompt.
+
+Paged KV cache (kv_blocks): keys/values live in a shared pool of fixed-size
+blocks. A request reserves only the blocks it will use, so more requests fit
+in the same memory than with one max_len buffer per slot.
 """
 import math
 import time
@@ -17,7 +26,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from model import SlotKVCache
+from model import PagedKVCache, SlotKVCache
 
 
 @dataclass
@@ -29,25 +38,41 @@ class Request:
     tokens: list = field(default_factory=list)  # generated tokens
     t_first: float = None  # time the first token was produced (seconds after run start)
     t_done: float = None
+    t_last: float = None  # time of the latest token (for inter-token latency)
 
 
 class Engine:
     def __init__(self, model, max_slots: int, max_len: int, policy: str = "continuous",
-                 cuda_graph: bool = None, bucket: int = 64):
+                 cuda_graph: bool = None, bucket: int = 64, max_batched_tokens: int = None,
+                 kv_blocks: int = None, block_size: int = 16):
+        """max_batched_tokens: token budget per step (decodes + prefill chunks); None = no
+        chunking, every admitted prompt is prefilled whole. kv_blocks: use a paged KV
+        cache with this many blocks of block_size positions; None = one max_len buffer
+        per slot."""
         cfg = model.cfg
         if max_len > cfg.n_ctx:
             raise ValueError(f"max_len={max_len} exceeds the model's context window ({cfg.n_ctx})")
         if policy not in ("continuous", "static"):
             raise ValueError(f"unknown policy {policy!r}")
+        if max_batched_tokens is not None and max_batched_tokens <= max_slots:
+            # decodes alone may use max_slots tokens; prefill must always get some of the budget
+            raise ValueError(f"max_batched_tokens={max_batched_tokens} must exceed max_slots={max_slots}")
+        if kv_blocks is not None and (kv_blocks < 1 or block_size < 1):
+            raise ValueError("kv_blocks and block_size must be >= 1")
         self.model = model
         self.S = max_slots
         self.max_len = max_len
         self.policy = policy
+        self.max_batched_tokens = max_batched_tokens
+        self.paged = kv_blocks is not None
+        self.block_size = block_size
         p = next(model.parameters())
         self.device, self.dtype = p.device, p.dtype
-        self.cache = SlotKVCache(
-            cfg.n_layer, max_slots, cfg.n_head, max_len, cfg.n_embd // cfg.n_head, self.device, self.dtype
-        )
+        dims = (cfg.n_layer, max_slots, cfg.n_head, max_len, cfg.n_embd // cfg.n_head, self.device, self.dtype)
+        if self.paged:
+            self.cache = PagedKVCache(*dims, num_blocks=kv_blocks, block_size=block_size)
+        else:
+            self.cache = SlotKVCache(*dims)
         self.cur = torch.zeros(max_slots, 1, dtype=torch.long, device=self.device)  # last token per slot
         self.act = torch.zeros(max_slots, dtype=torch.long, device=self.device)  # 1 = slot is generating
         self.bucket = bucket
@@ -97,23 +122,49 @@ class Engine:
         return self._step(kv_len)
 
     # ---- prefill ---------------------------------------------------------------------
-    def _prefill(self, batch):
-        """batch: list of (slot, Request). Prefills all prompts in one forward pass.
+    def _prefill(self, batch, slots):
+        """batch: list of (slot, start, n): prefill prompt tokens start..start+n-1 of the
+        request in each slot, all in one forward pass.
 
-        Returns the first generated token of each request.
+        Returns {slot: first generated token} for the requests whose prompt is now complete.
         """
-        lens = [len(r.prompt_ids) for _, r in batch]
+        lens = [n for _, _, n in batch]
         T = max(lens)
         ids = torch.zeros(len(batch), T, dtype=torch.long)  # right padding (pad id is irrelevant)
-        for i, (_, r) in enumerate(batch):
-            ids[i, : lens[i]] = torch.tensor(r.prompt_ids)
+        for i, (s, st, n) in enumerate(batch):
+            ids[i, :n] = torch.tensor(slots[s].prompt_ids[st : st + n])
         ids = ids.to(self.device, non_blocking=True)
-        slot_t = torch.tensor([s for s, _ in batch], device=self.device)
+        slot_t = torch.tensor([s for s, _, _ in batch], device=self.device)
         lens_t = torch.tensor(lens, device=self.device)
-        first = self.model.prefill_slots(ids, lens_t, self.cache, slot_t).argmax(dim=-1)
-        self.cur[slot_t, 0] = first
-        self.act[slot_t] = 1
-        return first.tolist()  # one GPU->CPU sync per admission round
+        if any(st for _, st, _ in batch):  # continuing chunks attend to what is already cached
+            starts = torch.tensor([st for _, st, _ in batch], device=self.device)
+            kv_len = max(st + n for _, st, n in batch)
+            logits = self.model.prefill_slots(ids, lens_t, self.cache, slot_t, starts, kv_len)
+        else:
+            logits = self.model.prefill_slots(ids, lens_t, self.cache, slot_t)
+        fin = [i for i, (s, st, n) in enumerate(batch) if st + n == len(slots[s].prompt_ids)]
+        if not fin:
+            return {}
+        fin_t = torch.tensor(fin, device=self.device)
+        first = logits[fin_t].argmax(dim=-1)
+        self.cur[slot_t[fin_t], 0] = first
+        self.act[slot_t[fin_t]] = 1
+        return dict(zip((batch[i][0] for i in fin), first.tolist()))  # one GPU->CPU sync
+
+    # ---- paged KV blocks -------------------------------------------------------------
+    def _blocks_needed(self, r: Request) -> int:
+        # positions written: the prompt plus every generated token except the last
+        return -(-(len(r.prompt_ids) + r.max_new_tokens - 1) // self.block_size)
+
+    def _assign_blocks(self, assigned):
+        """assigned: list of (slot, block ids). Writes them into the GPU block table."""
+        if not assigned:
+            return
+        rows = torch.zeros(len(assigned), self.cache.max_blocks, dtype=torch.long)
+        for i, (_, blocks) in enumerate(assigned):
+            rows[i, : len(blocks)] = torch.tensor(blocks)
+        idx = torch.tensor([s for s, _ in assigned], device=self.device)
+        self.cache.block_table[idx] = rows.to(self.device)
 
     # ---- main loop -------------------------------------------------------------------
     def _validate(self, r: Request):
@@ -126,6 +177,9 @@ class Engine:
                 f"request {r.rid}: prompt ({len(r.prompt_ids)}) + max_new_tokens ({r.max_new_tokens}) "
                 f"exceeds max_len ({self.max_len})"
             )
+        if self.paged and self._blocks_needed(r) > self.cache.num_blocks:
+            raise ValueError(f"request {r.rid} needs {self._blocks_needed(r)} KV blocks, "
+                             f"the pool has {self.cache.num_blocks}")
 
     @torch.no_grad()
     def run(self, requests, on_step=None):
@@ -133,74 +187,116 @@ class Engine:
 
         on_step, if given, is called as on_step(t, kind, slots) after every prefill
         ("prefill") and decode ("decode"), before finished requests are retired.
-        `slots` is the live slot -> Request list (None = free); it is for tracing
-        (demo_record.py) and adds a little Python overhead per step.
+        `slots` is the live slot -> Request list (None = free; a request still being
+        prefilled has no tokens yet); it is for tracing (demo_record.py) and adds a
+        little Python overhead per step.
         """
         for r in requests:
             self._validate(r)
         S = self.S
         waiting = deque(sorted(requests, key=lambda r: r.arrival))
         slots = [None] * S  # slot -> Request
-        lens_py = [0] * S  # python mirror of cache.lens (avoids GPU syncs)
-        n_active = 0
+        decoding = [False] * S  # prompt fully prefilled, generating tokens
+        lens_py = [0] * S  # python mirror of cache.lens for decoding slots (avoids GPU syncs)
+        prefilled = [0] * S  # prompt tokens already in the cache
+        prefilling = []  # slots still prefilling, in admission order
+        n_active = 0  # decoding slots
+        free_blocks = list(range(1, self.cache.num_blocks + 1)) if self.paged else None  # 0 = null block
+        owned = [[] for _ in range(S)]
         self.cache.lens.zero_()
         self.act.zero_()
-        steps = 0
+        if self.paged:
+            self.cache.block_table.zero_()
+        steps, prefill_passes, peak, gaps = 0, 0, 0, []
 
         def retire(done, t):
             nonlocal n_active
             for s in done:
                 slots[s].t_done = t
-                slots[s], lens_py[s] = None, 0
+                slots[s], decoding[s], lens_py[s] = None, False, 0
+                if self.paged:
+                    free_blocks.extend(owned[s])
+                    owned[s] = []
             n_active -= len(done)
             idx = torch.tensor(done, device=self.device)
             self.act[idx] = 0
             self.cache.lens[idx] = 0
+            if self.paged:
+                self.cache.block_table[idx] = 0
 
         if self.device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
-        while waiting or n_active:
+        while waiting or n_active or prefilling:
             now = time.perf_counter() - t0
-            # 1) admit waiting requests into free slots (static: only into an empty pool)
-            if self.policy == "continuous" or n_active == 0:
-                batch = []
+            # 1) admit arrived requests into free slots (static: only into an empty pool).
+            #    Paged: a request also needs all of its KV blocks free (FIFO, no skipping).
+            if self.policy == "continuous" or (n_active == 0 and not prefilling):
+                assigned = []
                 for s in range(S):
-                    if slots[s] is None and waiting and waiting[0].arrival <= now:
-                        batch.append((s, waiting.popleft()))
-                if batch:
-                    first = self._prefill(batch)
-                    t = time.perf_counter() - t0
-                    done = []
-                    for (s, r), tok in zip(batch, first):
-                        r.tokens, r.t_first = [tok], t
-                        slots[s], lens_py[s] = r, len(r.prompt_ids)
-                        n_active += 1
-                        if r.max_new_tokens == 1:
-                            done.append(s)
-                    if on_step:
-                        on_step(t, "prefill", slots)
-                    if done:
-                        retire(done, t)
+                    if slots[s] is not None or not waiting or waiting[0].arrival > now:
+                        continue
+                    if self.paged:
+                        need = self._blocks_needed(waiting[0])
+                        if need > len(free_blocks):
+                            break
+                        owned[s], free_blocks[:] = free_blocks[:need], free_blocks[need:]
+                        assigned.append((s, owned[s]))
+                    slots[s], prefilled[s] = waiting.popleft(), 0
+                    prefilling.append(s)
+                if self.paged:
+                    self._assign_blocks(assigned)
+            peak = max(peak, n_active + len(prefilling))
+
+            # 2) prefill: whole prompts, or chunks filling the step's token budget after decodes
+            if prefilling:
+                budget = float("inf") if self.max_batched_tokens is None else self.max_batched_tokens - n_active
+                batch = []
+                for s in prefilling:
+                    n = min(len(slots[s].prompt_ids) - prefilled[s], budget)
+                    batch.append((s, prefilled[s], n))
+                    budget -= n
+                    if budget <= 0:
+                        break
+                first = self._prefill(batch, slots)
+                prefill_passes += 1
+                t = time.perf_counter() - t0
+                for s, _, n in batch:
+                    prefilled[s] += n
+                done = []
+                for s, tok in first.items():
+                    r = slots[s]
+                    r.tokens, r.t_first, r.t_last = [tok], t, t
+                    prefilling.remove(s)
+                    decoding[s], lens_py[s] = True, len(r.prompt_ids)
+                    n_active += 1
+                    if r.max_new_tokens == 1:
+                        done.append(s)
+                if on_step:
+                    on_step(t, "prefill", slots)
+                if done:
+                    retire(done, t)
             if n_active == 0:
-                if waiting:
+                if waiting and not prefilling:
                     time.sleep(0.0005)  # nothing running, next request not here yet
                 continue
 
-            # 2) one decode step for all slots
-            kv_len = max(lens_py[s] for s in range(S) if slots[s] is not None) + 1
+            # 3) one decode step for all slots (only decoding slots' outputs are used)
+            kv_len = max(lens_py[s] for s in range(S) if decoding[s]) + 1
             out = self._decode(kv_len).tolist()  # one GPU->CPU sync per step
             steps += 1
             t = time.perf_counter() - t0
 
-            # 3) record tokens, free finished slots
+            # 4) record tokens, free finished slots
             done = []
             for s in range(S):
-                r = slots[s]
-                if r is None:
+                if not decoding[s]:
                     continue
+                r = slots[s]
                 lens_py[s] += 1
                 r.tokens.append(out[s])
+                gaps.append(t - r.t_last)
+                r.t_last = t
                 if len(r.tokens) >= r.max_new_tokens:
                     done.append(s)
             if on_step:
@@ -213,7 +309,8 @@ class Engine:
         total = time.perf_counter() - t0
         n_tok = sum(len(r.tokens) for r in requests)
         return {"seconds": total, "tokens": n_tok, "tok_per_s": n_tok / total, "steps": steps,
-                **latency_stats(requests)}
+                "prefill_passes": prefill_passes, "peak_running": peak,
+                **latency_stats(requests, gaps)}
 
     def generate(self, prompts, max_new_tokens: int):
         """Greedy-generate max_new_tokens for each prompt (list of token-id lists)."""
@@ -227,17 +324,21 @@ def _pct(xs, q):
     return xs[min(len(xs) - 1, int(round(q / 100 * (len(xs) - 1))))]
 
 
-def latency_stats(requests):
+def latency_stats(requests, gaps=None):
     """Per-request latency, measured from each request's arrival.
 
-    TTFT = time to first token. TPOT = time per output token after the first.
+    TTFT = time to first token. TPOT = time per output token after the first
+    (a per-request average). ITL = every gap between consecutive tokens of a
+    request (inter-token latency); its p99/max show stalls that TPOT averages away.
     """
     ttft = [r.t_first - r.arrival for r in requests]
     e2e = [r.t_done - r.arrival for r in requests]
     tpot = [(r.t_done - r.t_first) / (len(r.tokens) - 1) for r in requests if len(r.tokens) > 1]
     out = {}
-    for name, xs in (("ttft", ttft), ("tpot", tpot), ("e2e", e2e)):
+    for name, xs in (("ttft", ttft), ("tpot", tpot), ("e2e", e2e), ("itl", gaps or [])):
         if xs:
             out[name + "_p50"], out[name + "_p99"] = _pct(xs, 50), _pct(xs, 99)
             out[name + "_mean"] = sum(xs) / len(xs)
+    if gaps:
+        out["itl_max"] = max(gaps)
     return out

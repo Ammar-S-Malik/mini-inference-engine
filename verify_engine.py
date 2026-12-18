@@ -1,7 +1,8 @@
 """The batching engine must produce the same tokens as generating each request alone.
 
 Checks both scheduling policies (continuous, static), with and without CUDA
-graphs. Uses fewer slots than requests, so slots are freed and refilled mid-run,
+graphs, then chunked prefill (a token budget small enough to split every prompt),
+the paged KV cache, and both together. Uses fewer slots than requests, so slots are freed and refilled mid-run,
 and output lengths that cross several CUDA-graph attention buckets.
 
 Usage:  python verify_engine.py            (fp32)
@@ -59,12 +60,16 @@ def near_tie(r, ref):
     return d, gap, dtype == torch.float16 and gap <= TIE_TOL
 
 
-modes = [(policy, g) for policy in ("continuous", "static") for g in (False, True) if not g or device == "cuda"]
+graphs = [False, True] if device == "cuda" else [False]
+modes = [(f"{p}", dict(policy=p)) for p in ("continuous", "static")]
+modes += [("chunked prefill (budget 6)", dict(max_batched_tokens=6)),
+          ("paged KV (block 16)", dict(kv_blocks=40)),
+          ("paged + chunked", dict(kv_blocks=40, max_batched_tokens=6))]
 ok = True
-for policy, graph in modes:
+for (label, kw), graph in [(m, g) for m in modes for g in graphs]:
     reqs = make_requests()
-    stats = Engine(model, max_slots=3, max_len=192, policy=policy, cuda_graph=graph).run(reqs)  # 8 requests, 3 slots
-    name = f"{policy}, {'CUDA graphs' if graph else 'eager'}"
+    stats = Engine(model, max_slots=3, max_len=192, cuda_graph=graph, **kw).run(reqs)  # 8 requests, 3 slots
+    name = f"{label}, {'CUDA graphs' if graph else 'eager'}"
     bad, ties = [], []
     for r, ref in zip(reqs, refs):
         if r.tokens != ref:
@@ -72,7 +77,7 @@ for policy, graph in modes:
             (ties if tie else bad).append((r, d, gap))
     ok &= not bad
     status = "BAD" if bad else "OK "
-    print(f"[{tag}] [{status}] {name:<24} {stats['tokens']} tokens in {stats['steps']} decode steps")
+    print(f"[{tag}] [{status}] {name:<40} {stats['tokens']} tokens in {stats['steps']} decode steps")
     for r, d, gap in ties:
         print(f"   req {r.rid}: fp16 near-tie at token {d} (logit gap {gap:.3f}), allowed")
     for r, d, gap in bad:

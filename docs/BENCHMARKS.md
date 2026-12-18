@@ -10,7 +10,7 @@
 - **"HF loop"** is a hand-written greedy loop over the same HuggingFace model and KV cache, without `generate()`'s per-step machinery. It is the fair baseline for "is our model implementation faster?"; `generate()` also pays for its wrapper. Before timing, each script checks that the loop produces the same tokens as `generate()`.
 - "Aggregate throughput" is total tokens per second across a batch. Each individual request gets *slower* as the batch grows; section 4 measures per-request latency.
 
-Reproduce with `benchmark.py`, `benchmark_batch.py` and `benchmark_engine.py`; each takes `--fp16`.
+Reproduce with `benchmark.py`, `benchmark_batch.py`, `benchmark_engine.py`, `benchmark_chunked.py` and `benchmark_paged.py`; each takes `--fp16`. Benchmarks that compare several engines keep only one alive at a time: each holds a KV cache and CUDA graphs, and on an 8 GB card several fp32 engines at once overflow GPU memory, which Windows handles by paging to system RAM and slowing everything down by 10 to 100x.
 
 ## 1. Single request (`benchmark.py`)
 
@@ -124,7 +124,77 @@ The "vs HF" column mixes two effects (a faster implementation and a better sched
 | 80% | static | 198 | 436 | 1.4 | 339 | 842 | 3578 |
 | 80% | continuous | 6 | 30 | 2.1 | 160 | 590 | 3718 |
 
-Under arrivals, latency is where continuous batching really wins. A new request starts within one decode step instead of waiting for the whole current group to finish: median TTFT drops from hundreds of milliseconds to 6 to 8 ms, and median end-to-end latency falls by 2 to 3x. The trade-off is visible too: **TPOT is 30 to 50% higher with continuous batching**, because its batches are fuller and every admission pauses decoding for a prefill. Chunked prefill is the standard fix.
+Under arrivals, latency is where continuous batching really wins. A new request starts within one decode step instead of waiting for the whole current group to finish: median TTFT drops from hundreds of milliseconds to 6 to 8 ms, and median end-to-end latency falls by 2 to 3x. The trade-off is visible too: **TPOT is 30 to 50% higher with continuous batching**, because its batches are fuller and every admission pauses decoding for a prefill. Chunked prefill is the standard fix; section 5 measures when it helps here.
+
+## 5. Chunked prefill (`benchmark_chunked.py`)
+
+16 slots, 160 requests arriving as a Poisson process at 50% and 80% of capacity. One request in four has a **700-token prompt**, the rest have short prompts; outputs are 64 to 192 tokens. The budget is `max_batched_tokens`: per step, decodes first, then prompt chunks fill the rest ("none" = whole prompts, the engine before this change). **ITL** (inter-token latency) is every gap between two consecutive tokens of a request; its p99 and max show the stalls a long prefill causes, which TPOT (a per-request average) hides. Times in ms; each row is the median of 3 runs by ITL p99.
+
+**fp32** (capacity about 14 requests/s)
+
+| load | budget | ITL p50 | ITL p99 | ITL max | TPOT p50 | TTFT p50 | TTFT p99 | tokens/s |
+|---|---|---|---|---|---|---|---|---|
+| 50% | none | 9.0 | 26.3 | 61.0 | 9.4 | 11 | 69 | 814 |
+| 50% | 512 | 9.0 | 21.2 | 33.4 | 9.4 | 12 | 69 | 814 |
+| 50% | 256 | 9.0 | 18.8 | 29.9 | 9.5 | 12 | 101 | 813 |
+| 50% | 128 | 9.0 | 18.2 | 21.6 | 9.6 | 12 | 190 | 813 |
+| 50% | 64 | 9.0 | 21.7 | 24.1 | 10.3 | 157 | 718 | 793 |
+| 80% | none | 9.0 | 26.4 | 60.9 | 9.9 | 18 | 593 | 1215 |
+| 80% | 512 | 9.0 | 21.3 | 33.9 | 10.0 | 31 | 680 | 1209 |
+| 80% | 256 | 9.0 | 19.2 | 27.5 | 10.1 | 45 | 743 | 1205 |
+| 80% | 128 | 9.0 | 19.7 | 21.5 | 10.7 | 103 | 1093 | 1172 |
+| 80% | 64 | 9.5 | 21.7 | 22.6 | 12.3 | 334 | 2333 | 1080 |
+
+**fp16** (capacity about 38 requests/s)
+
+| load | budget | ITL p50 | ITL p99 | ITL max | TPOT p50 | TTFT p50 | TTFT p99 | tokens/s |
+|---|---|---|---|---|---|---|---|---|
+| 50% | none | 3.1 | 10.1 | 18.4 | 3.4 | 7 | 22 | 2293 |
+| 50% | 512 | 3.1 | 9.9 | 13.2 | 3.5 | 7 | 31 | 2293 |
+| 50% | 256 | 3.1 | 9.7 | 15.8 | 3.5 | 7 | 63 | 2293 |
+| 50% | 128 | 3.1 | 13.2 | 15.9 | 3.8 | 46 | 248 | 2241 |
+| 50% | 64 | 3.2 | 15.6 | 16.0 | 5.8 | 184 | 1219 | 1984 |
+| 80% | none | 3.1 | 9.9 | 18.5 | 3.6 | 8 | 269 | 3382 |
+| 80% | 512 | 3.1 | 10.8 | 15.6 | 3.7 | 15 | 353 | 3324 |
+| 80% | 256 | 3.1 | 10.0 | 15.4 | 3.9 | 25 | 443 | 3270 |
+| 80% | 128 | 3.2 | 14.8 | 15.7 | 4.9 | 172 | 998 | 2961 |
+| 80% | 64 | 3.3 | 15.5 | 70.4 | 6.6 | 1138 | 3266 | 2143 |
+
+**fp32: chunking works as intended.** A budget of 128 to 256 cuts the worst stall from 61 ms to 22 to 30 ms and ITL p99 by about 25%, at unchanged throughput. The price is time to first token: a long prompt now takes several steps to prefill, and at 80% load median TTFT grows from 18 ms to 45 ms (256) or 103 ms (128). Below 128 the extra passes cost more than they save.
+
+**fp16: chunking does not help at this model size.** A prefill pass costs a fixed ~4 ms (Python plus a few hundred eager kernel launches) and only ~3 µs per prompt token, so a 700-token prefill (~6 ms) is barely more than the overhead of any pass. Splitting it adds passes without removing real work: ITL p99 stays at 10 ms down to a budget of 256 and gets worse below, while TTFT grows sharply. Chunked prefill is built for prefills that take hundreds of milliseconds (larger models, longer prompts). Making it pay off here would need cheaper chunk passes: running them in the same forward pass as the decode step, as vLLM and Sarathi-Serve do, or capturing them in CUDA graphs (see [DESIGN.md](DESIGN.md#chunked-prefill)).
+
+![Chunked prefill, fp32](../benchmark_chunked_fp32.png)
+
+## 6. Paged KV cache (`benchmark_paged.py`)
+
+The 256-request mixed workload of section 3 (outputs 16 to 256 tokens), all waiting at t=0, `max_len` 320. A request writes 108 KV positions on average, but a contiguous slot reserves 320. Within each block of rows, **every configuration has the same KV memory**: *N* contiguous slots, or the same number of positions as 16-position blocks. "Peak running" is the most requests in flight at once. Throughput counts useful tokens; best of 2 runs.
+
+| KV budget (positions) | cache | slots | peak running | fp32 tok/s | vs contiguous | fp16 tok/s | vs contiguous |
+|---|---|---|---|---|---|---|---|
+| 1280 | contiguous | 4 | 4 | 1662 | 1.00x | 2890 | 1.00x |
+| 1280 | paged | 4 | 4 | 1468 | 0.88x | 2552 | 0.88x |
+| 1280 | paged | 8 | 8 | 1705 | **1.03x** | 3331 | **1.15x** |
+| 1280 | paged | 16 | 13 | 1160 | 0.70x | 2831 | 0.98x |
+| 2560 | contiguous | 8 | 8 | 2420 | 1.00x | 4479 | 1.00x |
+| 2560 | paged | 8 | 8 | 2053 | 0.85x | 3815 | 0.85x |
+| 2560 | paged | 16 | 16 | 2072 | 0.86x | 4765 | **1.06x** |
+| 2560 | paged | 32 | 25 | 1465 | 0.61x | 3597 | 0.80x |
+| 5120 | contiguous | 16 | 16 | 2806 | 1.00x | 6469 | 1.00x |
+| 5120 | paged | 16 | 16 | 2277 | 0.81x | 5049 | 0.78x |
+| 5120 | paged | 32 | 32 | 2527 | 0.90x | 6020 | 0.93x |
+| 5120 | paged | 64 | 45 | 1551 | 0.55x | 4137 | 0.64x |
+
+**Capacity: the paged cache does what it should.** In the same memory it runs up to 2.8x more requests at once (45 instead of 16), because each request holds only its own positions.
+
+**Throughput: at GPT-2-small scale, that capacity mostly does not turn into speed yet.** Two costs eat it:
+
+- **The block gather.** Attention copies each slot's blocks into a contiguous tensor every step. With the same slots (rows 2, 6, 10) this costs 12 to 22%. Measured on its own, the gather for 64 slots at 256 positions takes 3.2 ms per step, close to the GPU's memory bandwidth, and the whole graphed decode step goes from 3.5 ms (contiguous) to 6.5 ms (paged). Decode attention is about two thirds of the step at these lengths, so roughly doubling its memory traffic hurts.
+- **Idle slots still cost.** The graphed decode step processes every slot, including slots waiting for blocks. With 4x the slots, requests wait for memory (peak 13, 25 or 45 out of 16, 32 or 64), but every step still computes and gathers all rows.
+
+Paging wins only where memory is the binding constraint and the extra concurrency is cheap: the smallest budgets with 2x the slots (up to **1.15x** in fp16). The fixes are known and are the next steps: an attention kernel that reads through the block table instead of gathering (what vLLM's PagedAttention kernel, FlashAttention's `block_table` argument and FlexAttention do), and decode graphs captured per batch size so that only running requests are computed (as nano-vllm does).
+
+![Paged KV cache, fp16](../benchmark_paged_fp16.png)
 
 ## Caveats
 

@@ -93,3 +93,84 @@ def test_engine_rejects_bad_requests(model, bad):
 def test_engine_rejects_max_len_beyond_context(model):
     with pytest.raises(ValueError):
         Engine(model, max_slots=1, max_len=TINY.n_ctx + 1, cuda_graph=False)
+
+
+# ---- chunked prefill and paged KV cache ------------------------------------------------
+LONG = [5, 40, 1, 17, 9, 60, 3]  # output lengths
+PLEN = [30, 2, 45, 11, 1, 25, 38]  # prompt lengths: several longer than the chunk budgets below
+
+
+def long_requests(arrival_gap=0.0):
+    return [Request(i, prompt(i, p), n, arrival=arrival_gap * i) for i, (p, n) in enumerate(zip(PLEN, LONG))]
+
+
+def check(model, reqs):
+    for r in reqs:
+        assert r.tokens == alone(model, r.prompt_ids, r.max_new_tokens), f"request {r.rid}"
+
+
+@pytest.mark.parametrize("policy", ["continuous", "static"])
+@pytest.mark.parametrize("budget", [4, 7, 16, 64])
+@pytest.mark.parametrize("graph", [False, True])
+def test_chunked_prefill_matches_alone(model, policy, budget, graph):
+    if graph and dev(model).type != "cuda":
+        pytest.skip("CUDA graphs need a GPU")
+    reqs = long_requests()
+    stats = Engine(model, max_slots=3, max_len=110, policy=policy, cuda_graph=graph, bucket=16,
+                   max_batched_tokens=budget).run(reqs)
+    check(model, reqs)
+    if budget < max(PLEN):
+        assert stats["prefill_passes"] > 1
+
+
+def test_chunked_prefill_one_token_chunks(model):
+    """Budget = slots + 1: while every other slot decodes, prompts advance one token per step."""
+    reqs = long_requests()
+    Engine(model, max_slots=3, max_len=110, cuda_graph=False, max_batched_tokens=4).run(reqs)
+    check(model, reqs)
+
+
+@pytest.mark.parametrize("policy", ["continuous", "static"])
+@pytest.mark.parametrize("block_size", [1, 4, 16])
+@pytest.mark.parametrize("graph", [False, True])
+def test_paged_matches_alone(model, policy, block_size, graph):
+    if graph and dev(model).type != "cuda":
+        pytest.skip("CUDA graphs need a GPU")
+    reqs = long_requests()
+    Engine(model, max_slots=3, max_len=110, policy=policy, cuda_graph=graph, bucket=16,
+           kv_blocks=200 // block_size, block_size=block_size).run(reqs)
+    check(model, reqs)
+
+
+def test_paged_small_pool_queues_requests(model):
+    """A pool that holds ~one request at a time: requests wait for blocks, slots go unused."""
+    reqs = long_requests()
+    biggest = max(p + n - 1 for p, n in zip(PLEN, LONG))
+    stats = Engine(model, max_slots=4, max_len=110, cuda_graph=False,
+                   kv_blocks=-(-biggest // 4) + 2, block_size=4).run(reqs)
+    check(model, reqs)
+    assert stats["peak_running"] < 4
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_paged_and_chunked_together(model, graph):
+    if graph and dev(model).type != "cuda":
+        pytest.skip("CUDA graphs need a GPU")
+    reqs = long_requests(arrival_gap=0.001)
+    Engine(model, max_slots=3, max_len=110, cuda_graph=graph, bucket=16, max_batched_tokens=8,
+           kv_blocks=40, block_size=4).run(reqs)
+    check(model, reqs)
+
+
+def test_engine_reports_inter_token_latency(model):
+    reqs = long_requests()
+    stats = Engine(model, max_slots=3, max_len=110, cuda_graph=False, max_batched_tokens=8).run(reqs)
+    assert 0 < stats["itl_p50"] <= stats["itl_p99"] <= stats["itl_max"]
+
+
+def test_engine_rejects_bad_chunk_and_pool_settings(model):
+    with pytest.raises(ValueError):
+        Engine(model, max_slots=4, max_len=32, cuda_graph=False, max_batched_tokens=4)
+    with pytest.raises(ValueError):  # needs ceil((30 + 2 - 1) / 4) = 8 blocks, pool has 5
+        Engine(model, max_slots=1, max_len=64, cuda_graph=False, kv_blocks=5, block_size=4).run(
+            [Request(0, prompt(0, 30), 2)])
