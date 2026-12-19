@@ -71,14 +71,14 @@ def test_engine_matches_alone(model, policy, graph):
         pytest.skip("CUDA graphs need a GPU")
     lens = [5, 40, 1, 17, 9, 60, 3]
     reqs = [Request(i, prompt(i, 2 + i), n) for i, n in enumerate(lens)]
-    Engine(model, max_slots=3, max_len=100, policy=policy, cuda_graph=graph, bucket=16).run(reqs)
+    Engine(model, fused=False, max_slots=3, max_len=100, policy=policy, cuda_graph=graph, bucket=16).run(reqs)
     for r in reqs:
         assert r.tokens == alone(model, r.prompt_ids, r.max_new_tokens), f"request {r.rid}"
 
 
 def test_engine_reports_latency(model):
     reqs = [Request(i, prompt(i, 4), 6, arrival=0.002 * i) for i in range(4)]
-    stats = Engine(model, max_slots=2, max_len=32, cuda_graph=False).run(reqs)
+    stats = Engine(model, fused=False, max_slots=2, max_len=32, cuda_graph=False).run(reqs)
     assert stats["tokens"] == 24
     assert all(r.t_first >= r.arrival and r.t_done >= r.t_first for r in reqs)
     assert stats["ttft_p50"] >= 0 and stats["tpot_p50"] > 0
@@ -87,12 +87,12 @@ def test_engine_reports_latency(model):
 @pytest.mark.parametrize("bad", [Request(0, [1, 2], 0), Request(0, [], 4), Request(0, [1] * 30, 10)])
 def test_engine_rejects_bad_requests(model, bad):
     with pytest.raises(ValueError):
-        Engine(model, max_slots=1, max_len=32, cuda_graph=False).run([bad])
+        Engine(model, fused=False, max_slots=1, max_len=32, cuda_graph=False).run([bad])
 
 
 def test_engine_rejects_max_len_beyond_context(model):
     with pytest.raises(ValueError):
-        Engine(model, max_slots=1, max_len=TINY.n_ctx + 1, cuda_graph=False)
+        Engine(model, fused=False, max_slots=1, max_len=TINY.n_ctx + 1, cuda_graph=False)
 
 
 # ---- chunked prefill and paged KV cache ------------------------------------------------
@@ -116,7 +116,7 @@ def test_chunked_prefill_matches_alone(model, policy, budget, graph):
     if graph and dev(model).type != "cuda":
         pytest.skip("CUDA graphs need a GPU")
     reqs = long_requests()
-    stats = Engine(model, max_slots=3, max_len=110, policy=policy, cuda_graph=graph, bucket=16,
+    stats = Engine(model, fused=False, max_slots=3, max_len=110, policy=policy, cuda_graph=graph, bucket=16,
                    max_batched_tokens=budget).run(reqs)
     check(model, reqs)
     if budget < max(PLEN):
@@ -126,7 +126,7 @@ def test_chunked_prefill_matches_alone(model, policy, budget, graph):
 def test_chunked_prefill_one_token_chunks(model):
     """Budget = slots + 1: while every other slot decodes, prompts advance one token per step."""
     reqs = long_requests()
-    Engine(model, max_slots=3, max_len=110, cuda_graph=False, max_batched_tokens=4).run(reqs)
+    Engine(model, fused=False, max_slots=3, max_len=110, cuda_graph=False, max_batched_tokens=4).run(reqs)
     check(model, reqs)
 
 
@@ -137,7 +137,7 @@ def test_paged_matches_alone(model, policy, block_size, graph):
     if graph and dev(model).type != "cuda":
         pytest.skip("CUDA graphs need a GPU")
     reqs = long_requests()
-    Engine(model, max_slots=3, max_len=110, policy=policy, cuda_graph=graph, bucket=16,
+    Engine(model, fused=False, max_slots=3, max_len=110, policy=policy, cuda_graph=graph, bucket=16,
            kv_blocks=200 // block_size, block_size=block_size).run(reqs)
     check(model, reqs)
 
@@ -146,7 +146,7 @@ def test_paged_small_pool_queues_requests(model):
     """A pool that holds ~one request at a time: requests wait for blocks, slots go unused."""
     reqs = long_requests()
     biggest = max(p + n - 1 for p, n in zip(PLEN, LONG))
-    stats = Engine(model, max_slots=4, max_len=110, cuda_graph=False,
+    stats = Engine(model, fused=False, max_slots=4, max_len=110, cuda_graph=False,
                    kv_blocks=-(-biggest // 4) + 2, block_size=4).run(reqs)
     check(model, reqs)
     assert stats["peak_running"] < 4
@@ -157,22 +157,22 @@ def test_paged_and_chunked_together(model, graph):
     if graph and dev(model).type != "cuda":
         pytest.skip("CUDA graphs need a GPU")
     reqs = long_requests(arrival_gap=0.001)
-    Engine(model, max_slots=3, max_len=110, cuda_graph=graph, bucket=16, max_batched_tokens=8,
+    Engine(model, fused=False, max_slots=3, max_len=110, cuda_graph=graph, bucket=16, max_batched_tokens=8,
            kv_blocks=40, block_size=4).run(reqs)
     check(model, reqs)
 
 
 def test_engine_reports_inter_token_latency(model):
     reqs = long_requests()
-    stats = Engine(model, max_slots=3, max_len=110, cuda_graph=False, max_batched_tokens=8).run(reqs)
+    stats = Engine(model, fused=False, max_slots=3, max_len=110, cuda_graph=False, max_batched_tokens=8).run(reqs)
     assert 0 < stats["itl_p50"] <= stats["itl_p99"] <= stats["itl_max"]
 
 
 def test_engine_rejects_bad_chunk_and_pool_settings(model):
     with pytest.raises(ValueError):
-        Engine(model, max_slots=4, max_len=32, cuda_graph=False, max_batched_tokens=4)
+        Engine(model, fused=False, max_slots=4, max_len=32, cuda_graph=False, max_batched_tokens=4)
     with pytest.raises(ValueError):  # needs ceil((30 + 2 - 1) / 4) = 8 blocks, pool has 5
-        Engine(model, max_slots=1, max_len=64, cuda_graph=False, kv_blocks=5, block_size=4).run(
+        Engine(model, fused=False, max_slots=1, max_len=64, cuda_graph=False, kv_blocks=5, block_size=4).run(
             [Request(0, prompt(0, 30), 2)])
 
 
@@ -268,3 +268,16 @@ def test_fused_rejects_bad_backend(model):
     if dev(model).type == "cpu":
         with pytest.raises(ValueError):
             Engine(model, max_slots=2, max_len=32, cuda_graph=False, fused=True, attn_backend="triton")
+
+
+def test_fused_is_the_default_with_triton_on_cuda(model):
+    eng = Engine(model, max_slots=2, max_len=32, cuda_graph=False)
+    assert eng.fused == (dev(model).type == "cuda" and HAS_TRITON)
+
+
+def test_fused_step_size_ignores_idle_slots(model):
+    """Graph buckets and their query-block / logit rows depend on tokens, not max_slots."""
+    small = Engine(model, max_slots=2, max_len=32, cuda_graph=False, fused=True, attn_backend="torch")
+    big = Engine(model, max_slots=64, max_len=32, cuda_graph=False, fused=True, attn_backend="torch")
+    assert small._flat_buckets() == big._flat_buckets()
+    assert big._bucket_shape(4) == (1 + 4, 4)

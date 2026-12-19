@@ -61,10 +61,12 @@ def near_tie(r, ref):
 
 
 graphs = [False, True] if device == "cuda" else [False]
-modes = [(f"{p}", dict(policy=p)) for p in ("continuous", "static")]
-modes += [("chunked prefill (budget 6)", dict(max_batched_tokens=6)),
-          ("paged KV (block 16)", dict(kv_blocks=40)),
-          ("paged + chunked", dict(kv_blocks=40, max_batched_tokens=6)),
+modes = [(f"separate, {p}", dict(policy=p, fused=False)) for p in ("continuous", "static")]
+modes += [("separate, chunked (budget 6)", dict(fused=False, max_batched_tokens=6)),
+          ("separate, paged KV (block 16)", dict(fused=False, kv_blocks=40)),
+          ("separate, paged + chunked", dict(fused=False, kv_blocks=40, max_batched_tokens=6)),
+          ("fused, continuous (the default)", dict(fused=True)),
+          ("fused, static", dict(fused=True, policy="static")),
           ("fused (budget 6)", dict(fused=True, max_batched_tokens=6)),
           ("fused paged (budget 6)", dict(fused=True, kv_blocks=40, max_batched_tokens=6)),
           ("fused paged, whole prompts", dict(fused=True, kv_blocks=40))]
@@ -80,7 +82,7 @@ for (label, kw), graph in [(m, g) for m in modes for g in graphs]:
             (ties if tie else bad).append((r, d, gap))
     ok &= not bad
     status = "BAD" if bad else "OK "
-    print(f"[{tag}] [{status}] {name:<40} {stats['tokens']} tokens in {stats['steps']} decode steps")
+    print(f"[{tag}] [{status}] {name:<46} {stats['tokens']} tokens in {stats['steps']} decode steps")
     for r, d, gap in ties:
         print(f"   req {r.rid}: fp16 near-tie at token {d} (logit gap {gap:.3f}), allowed")
     for r, d, gap in bad:

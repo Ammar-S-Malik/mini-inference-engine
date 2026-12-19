@@ -1,6 +1,8 @@
 """Batching engine: continuous or static scheduling over a fixed pool of slots.
 
-A fixed pool of `max_slots` sequence slots. Every step decodes ALL slots in one
+On CUDA with Triton installed, every step is a fused pass (see "Fused steps"
+below); otherwise the engine falls back to the separate-pass design described
+first. A fixed pool of `max_slots` sequence slots. Every step decodes ALL slots in one
 forward pass. With policy="continuous", a finished request frees its slot at
 once and the next waiting request is prefilled into it, so the batch never
 idles waiting for its longest member. policy="static" only admits a new group
@@ -19,8 +21,10 @@ Paged KV cache (kv_blocks): keys/values live in a shared pool of fixed-size
 blocks. A request reserves only the blocks it will use, so more requests fit
 in the same memory than with one max_len buffer per slot.
 
-Fused steps (fused=True): every step is ONE forward pass over a flat batch of
-tokens, one per decoding request plus that step's prompt chunks, as in vLLM V1.
+Fused steps (the default on CUDA with Triton; fused=True/False to choose): every
+step is ONE forward pass over a flat batch of tokens, one per decoding request
+plus that step's prompt chunks, as in vLLM V1. Only running requests are in the
+batch, so idle slots cost nothing.
 Attention runs in a Triton kernel that reads keys/values straight from either
 cache (paged_attention.py), so it needs no per-step attention-length buckets and
 no gather. Passes are captured in CUDA graphs per token-count bucket, so prefill
@@ -52,13 +56,14 @@ class Request:
 class Engine:
     def __init__(self, model, max_slots: int, max_len: int, policy: str = "continuous",
                  cuda_graph: bool = None, bucket: int = 64, max_batched_tokens: int = None,
-                 kv_blocks: int = None, block_size: int = 16, fused: bool = False,
+                 kv_blocks: int = None, block_size: int = 16, fused: bool = None,
                  attn_backend: str = None):
         """max_batched_tokens: token budget per step (decodes + prefill chunks); None = no
         chunking, every admitted prompt is prefilled whole. kv_blocks: use a paged KV
         cache with this many blocks of block_size positions; None = one max_len buffer
-        per slot. fused: run each step as one flat pass (decodes + chunks together).
-        attn_backend (fused only): "triton" or "torch"; default triton on CUDA when installed."""
+        per slot. fused: run each step as one flat pass (decodes + chunks together); None =
+        fused on CUDA when Triton is installed, else separate passes. attn_backend (fused
+        only): "triton" or "torch"; default triton on CUDA when installed."""
         cfg = model.cfg
         if max_len > cfg.n_ctx:
             raise ValueError(f"max_len={max_len} exceeds the model's context window ({cfg.n_ctx})")
@@ -89,6 +94,8 @@ class Engine:
         self.graphs = {}  # kv_len bucket -> (CUDAGraph, next-token output tensor)
         if cuda_graph is None:
             cuda_graph = self.device.type == "cuda"
+        if fused is None:
+            fused = self.device.type == "cuda" and HAS_TRITON
         self.fused = fused
         if fused:
             if attn_backend is None:
@@ -147,42 +154,46 @@ class Engine:
 
     # ---- fused step: one flat pass over decodes + prompt chunks ------------------------
     def _flat_buckets(self):
-        """Token counts a graph is captured for: every slot decoding, doubling up to 256,
-        then every 128 up to the step budget (or 1024 tokens without one), so a step is
-        padded by at most ~2x when small and by < 128 tokens when large. Larger steps run eagerly."""
+        """Token counts a graph is captured for: powers of two up to 256, then every 128 up
+        to the step budget (or 1024 tokens without one). A step is padded to the smallest
+        bucket that fits: by at most 2x when small, by < 128 tokens when large. Buckets
+        depend on tokens, not on max_slots, so a step costs what its running requests
+        need however many slots sit idle. Larger steps run eagerly."""
         cap = self.max_batched_tokens or 1024
-        sizes, n = {self.S, cap}, self.S
-        while n * 2 < min(cap, 256):
-            n *= 2
+        sizes, n = {cap}, 1
+        while n < min(cap, 256):
             sizes.add(n)
+            n *= 2
         sizes.update(range(256, cap, 128))
-        return sorted(s for s in sizes if s >= self.S)
+        return sorted(sizes)
 
-    def _nqb(self, T):  # query blocks a bucket of T tokens may need: each sequence adds <= 1 partial block
-        return -(-T // BLOCK_M) + self.S
+    def _bucket_shape(self, T):
+        """(query blocks, logit rows) a bucket of T tokens may need. A step holds at most
+        min(T, slots) sequences; each adds at most one partial query block."""
+        n_seq = min(T, self.S)
+        return -(-T // BLOCK_M) + n_seq, n_seq
 
-    def _flat_body(self, buf, T, nqb, seqs=None):
+    def _flat_body(self, buf, T, nqb, L, seqs=None):
         """The pass itself. buf holds every per-step input (graph-static when captured):
         ids (-1 = take the slot's last generated token), pos, slot, query blocks, logit rows."""
-        S = self.S
         ids_in, pos, tok_slot, qb_slot, qb_start, qb_len, logit_idx, logit_slot = torch.split(
-            buf, [T, T, T, nqb, nqb, nqb, S, S])
+            buf, [T, T, T, nqb, nqb, nqb, L, L])
         ids = torch.where(ids_in >= 0, ids_in, self.cur_flat[tok_slot])
         meta = FlatMeta(pos, tok_slot, qb_slot, qb_start, qb_len, logit_idx, self.backend, seqs)
         nxt = self.model.forward_flat(ids, self.cache, meta).argmax(dim=-1)
         self.cur_flat[logit_slot] = nxt  # unused logit rows write to the sink row S
         return nxt
 
-    def _flat_inputs(self, seqs, T, nqb):
+    def _flat_inputs(self, seqs, T, nqb, L):
         """seqs: list of (slot, ids or None for a decode token, first position, n, wants logits).
-        Returns the packed CPU input vector (padded to T tokens / nqb blocks), the
-        torch-backend sequence list and the number of logit rows."""
+        Returns the packed CPU input vector (padded to T tokens, nqb blocks, L logit rows),
+        the torch-backend sequence list and the number of logit rows used."""
         S = self.S
         pad_slot, pad_pos = self.cache.pad_target(S)
         ids, pos, tslot = [0] * T, [pad_pos] * T, [pad_slot] * T
         qb_slot, qb_start, qb_len = [0] * nqb, [0] * nqb, [0] * nqb
-        logit_idx, logit_slot = [0] * S, [S] * S
-        ref, t, b, L = [], 0, 0, 0
+        logit_idx, logit_slot = [0] * L, [S] * L
+        ref, t, b, n_out = [], 0, 0, 0
         for slot, tok_ids, p0, n, want in seqs:
             ids[t : t + n] = [-1] if tok_ids is None else tok_ids
             pos[t : t + n] = range(p0, p0 + n)
@@ -191,12 +202,12 @@ class Engine:
                 qb_slot[b], qb_start[b], qb_len[b] = slot, t + o, min(BLOCK_M, n - o)
                 b += 1
             if want:
-                logit_idx[L], logit_slot[L] = t + n - 1, slot
-                L += 1
+                logit_idx[n_out], logit_slot[n_out] = t + n - 1, slot
+                n_out += 1
             ref.append((slot, t, n, p0))
             t += n
         buf = torch.tensor(ids + pos + tslot + qb_slot + qb_start + qb_len + logit_idx + logit_slot)
-        return buf, ref, L
+        return buf, ref, n_out
 
     def _flat_step(self, seqs):
         """Run one fused pass; returns the next token of every sequence that wants logits."""
@@ -204,13 +215,13 @@ class Engine:
         for Tb in self.flat_graphs:
             if Tb >= T:
                 g, gbuf, out = self.flat_graphs[Tb]
-                buf, _, L = self._flat_inputs(seqs, Tb, self._nqb(Tb))
+                buf, _, n_out = self._flat_inputs(seqs, Tb, *self._bucket_shape(Tb))
                 gbuf.copy_(buf)
                 g.replay()
-                return out[:L].tolist()  # one GPU->CPU sync per step
-        nqb = -(-T // BLOCK_M) + len(seqs)
-        buf, ref, L = self._flat_inputs(seqs, T, nqb)
-        return self._flat_body(buf.to(self.device), T, nqb, ref)[:L].tolist()
+                return out[:n_out].tolist()  # one GPU->CPU sync per step
+        nqb, L = -(-T // BLOCK_M) + len(seqs), len(seqs)
+        buf, ref, n_out = self._flat_inputs(seqs, T, nqb, L)
+        return self._flat_body(buf.to(self.device), T, nqb, L, ref)[:n_out].tolist()
 
     @torch.no_grad()
     def _capture_flat_graphs(self):
@@ -219,19 +230,19 @@ class Engine:
         buckets = self._flat_buckets()
         bufs = {}
         for T in buckets:
-            buf, _, _ = self._flat_inputs([], T, self._nqb(T))
+            buf, _, _ = self._flat_inputs([], T, *self._bucket_shape(T))
             bufs[T] = buf.to(self.device)
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):  # compile the Triton kernel, warm up cuBLAS
             for T in buckets:
-                self._flat_body(bufs[T], T, self._nqb(T))
+                self._flat_body(bufs[T], T, *self._bucket_shape(T))
         torch.cuda.current_stream().wait_stream(side)
         pool = None
         for T in reversed(buckets):  # largest first, so smaller graphs reuse its memory pool
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=pool):
-                out = self._flat_body(bufs[T], T, self._nqb(T))
+                out = self._flat_body(bufs[T], T, *self._bucket_shape(T))
             pool = g.pool()
             self.flat_graphs[T] = (g, bufs[T], out)
         self.flat_graphs = dict(sorted(self.flat_graphs.items()))  # smallest bucket first
