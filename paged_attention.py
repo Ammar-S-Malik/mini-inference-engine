@@ -14,7 +14,9 @@ with block = block_table[slot, pos // block_size], offset = pos % block_size.
 
 The Triton kernel follows the design of vLLM's unified Triton attention: one
 program per (query block, head); a query block holds up to BLOCK_M tokens of a
-single sequence. It walks that sequence's keys BLOCK_N at a time through the
+single sequence. With grouped-query attention, query head h reads key/value head
+h // group (the simple mapping: each key block is read once per query head, not
+once per group). It walks that sequence's keys BLOCK_N at a time through the
 block table, with an online softmax (FlashAttention style), so nothing is
 gathered into a temporary copy. The loop bound is read from GPU memory, so the
 launch never depends on sequence lengths and CUDA graphs can capture it.
@@ -46,11 +48,12 @@ if HAS_TRITON:
     def _flat_paged_attention_kernel(
         Q, K, V, O, BT, POS, QB_SLOT, QB_START, QB_LEN,
         sq_t, sq_h, so_t, so_h, sk_b, sk_o, sk_h, s_bt, qk_scale,
-        BS: tl.constexpr, D: tl.constexpr, D_PAD: tl.constexpr,
+        BS: tl.constexpr, D: tl.constexpr, D_PAD: tl.constexpr, GROUP: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, IEEE: tl.constexpr,
     ):
         qb = tl.program_id(0)
-        h = tl.program_id(1)
+        h = tl.program_id(1)  # query head
+        kv_h = h // GROUP  # its key/value head: KV head j serves query heads j*G .. j*G+G-1 (HF layout)
         n = tl.load(QB_LEN + qb)
         if n == 0:  # padding query block (CUDA-graph buckets are padded)
             return
@@ -72,7 +75,7 @@ if HAS_TRITON:
             kp = n0 + tl.arange(0, BLOCK_N)
             kmask = kp < kv_end
             blk = tl.load(BT + slot * s_bt + kp // BS, mask=kmask, other=0)
-            base = blk * sk_b + (kp % BS) * sk_o + h * sk_h
+            base = blk * sk_b + (kp % BS) * sk_o + kv_h * sk_h
             lmask = kmask[:, None] & dmask[None, :]
             k = tl.load(K + base[:, None] + d[None, :], mask=lmask, other=0.0)
             v = tl.load(V + base[:, None] + d[None, :], mask=lmask, other=0.0)
@@ -96,9 +99,10 @@ if HAS_TRITON:
                  out.to(O.dtype.element_ty), mask=rmask[:, None] & dmask[None, :])
 
 
-def flat_attention_triton(q, k_cache, v_cache, strides, block_table, block_size, pos, qb_slot, qb_start, qb_len):
-    """q: (T, H, D) (last dim contiguous). k_cache/v_cache: the layer's cache tensors,
-    strides = (block, offset, head) in elements. pos: (T,) absolute positions.
+def flat_attention_triton(q, k_cache, v_cache, strides, block_table, block_size, pos, qb_slot, qb_start, qb_len,
+                          group=1):
+    """q: (T, H, D) (last dim contiguous). k_cache/v_cache: the layer's cache tensors, holding
+    H / group key/value heads; strides = (block, offset, head) in elements. pos: (T,) absolute positions.
     qb_slot / qb_start / qb_len: (NQB,) query blocks (slot, first token, rows; rows=0 = padding).
     Returns (T, H, D); rows of padding tokens are zero."""
     T, H, D = q.shape
@@ -108,18 +112,20 @@ def flat_attention_triton(q, k_cache, v_cache, strides, block_table, block_size,
         q, k_cache, v_cache, o, block_table, pos, qb_slot, qb_start, qb_len,
         q.stride(0), q.stride(1), o.stride(0), o.stride(1), *strides, block_table.stride(0),
         (1.0 / math.sqrt(D)) * 1.4426950408889634,
-        BS=block_size, D=D, D_PAD=max(16, triton.next_power_of_2(D)),
+        BS=block_size, D=D, D_PAD=max(16, triton.next_power_of_2(D)), GROUP=group,
         BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, IEEE=q.dtype == torch.float32,
     )
     return o
 
 
 def flat_attention_torch(q, cache, layer, seqs):
-    """Reference: seqs is a CPU list of (slot, first token index, n tokens, first position)."""
+    """Reference: seqs is a CPU list of (slot, first token index, n tokens, first position).
+    The cache may hold fewer key/value heads than q has heads (grouped-query attention)."""
     out = torch.zeros_like(q)
     for slot, st, n, p0 in seqs:
         k, v = cache.read_seq(layer, slot, p0 + n)  # (H, p0+n, D)
         qq = q[st : st + n].transpose(0, 1)  # (H, n, D)
         mask = torch.arange(p0 + n, device=q.device)[None, :] <= (p0 + torch.arange(n, device=q.device))[:, None]
-        out[st : st + n] = F.scaled_dot_product_attention(qq, k, v, attn_mask=mask).transpose(0, 1)
+        out[st : st + n] = F.scaled_dot_product_attention(
+            qq, k, v, attn_mask=mask, enable_gqa=k.size(0) != qq.size(0)).transpose(0, 1)
     return out

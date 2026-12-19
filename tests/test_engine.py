@@ -1,4 +1,4 @@
-"""Fast unit tests on a tiny random-weight GPT-2. No downloads; run on CPU in seconds.
+"""Fast unit tests on tiny random-weight models (GPT-2 and Llama). No downloads; run on CPU in seconds.
 
     python -m pytest -q
 
@@ -14,16 +14,38 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from engine import Engine, Request  # noqa: E402
 from generate import generate_batched, generate_cached, generate_naive  # noqa: E402
-from model import GPT2, GPT2Config  # noqa: E402
+from model import GPT2, GPT2Config, llama_from_hf  # noqa: E402
 
 TINY = GPT2Config(vocab_size=97, n_ctx=128, n_embd=32, n_head=4, n_layer=2)
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
 
-@pytest.fixture(scope="module", params=DEVICES)
-def model(request):
+def tiny_hf_llama(n_head=4, n_kv_head=2, tied=False):
+    """A random HF LlamaForCausalLM: 2 layers, head_dim 16, grouped-query attention.
+    Weights are larger than HF's default init (and norm weights are not all ones) so
+    logits are well spread: greedy tokens then don't hinge on rounding-level ties."""
+    from transformers import LlamaConfig as HFLlamaConfig, LlamaForCausalLM
+
     torch.manual_seed(0)
-    return GPT2(TINY).to(request.param).eval()
+    cfg = HFLlamaConfig(vocab_size=TINY.vocab_size, hidden_size=16 * n_head, intermediate_size=96,
+                        num_hidden_layers=2, num_attention_heads=n_head, num_key_value_heads=n_kv_head,
+                        max_position_embeddings=TINY.n_ctx, rope_theta=500.0, rms_norm_eps=1e-5,
+                        tie_word_embeddings=tied, initializer_range=0.3)
+    hf = LlamaForCausalLM(cfg).eval()
+    with torch.no_grad():
+        for name, p in hf.named_parameters():
+            if "norm" in name:
+                p.normal_(1.0, 0.2)
+    return hf
+
+
+@pytest.fixture(scope="module", params=[(a, d) for a in ("gpt2", "llama") for d in DEVICES],
+                ids=lambda p: f"{p[0]}-{p[1]}")
+def model(request):
+    arch, device = request.param
+    torch.manual_seed(0)
+    m = GPT2(TINY) if arch == "gpt2" else llama_from_hf(tiny_hf_llama())
+    return m.to(device).eval()
 
 
 def dev(model):
@@ -204,27 +226,42 @@ def flat_case(cache, seqs, H, D, dtype):
     return q, meta
 
 
-@needs_triton
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
-@pytest.mark.parametrize("kind", ["slot", "paged"])
-@pytest.mark.parametrize("D", [8, 64])
-def test_triton_kernel_matches_torch(dtype, kind, D):
+def run_kernel_case(dtype, kind, D, H, H_kv):
     from paged_attention import flat_attention_torch, flat_attention_triton
-    H, max_len = 3, 160
+    max_len = 160
     if kind == "slot":
-        cache = SlotKVCache(1, 4, H, max_len, D, "cuda", dtype)
+        cache = SlotKVCache(1, 4, H_kv, max_len, D, "cuda", dtype)
     else:
-        cache = PagedKVCache(1, 4, H, max_len, D, "cuda", dtype, num_blocks=100, block_size=4)
+        cache = PagedKVCache(1, 4, H_kv, max_len, D, "cuda", dtype, num_blocks=100, block_size=4)
         perm = torch.randperm(100, device="cuda")[:80] + 1  # scattered, non-contiguous blocks
         cache.block_table[:4, :20] = perm.view(4, 20)
     # decodes at odd positions, a chunk continuing a prompt, a fresh prompt, a 1-token chunk
     seqs = [(0, 37, 1), (1, 3, 1), (2, 20, 45), (3, 0, 33)]
     q, meta = flat_case(cache, seqs, H, D, dtype)
     kc, vc, strides, table, bs = cache.kernel_view(0)
-    out = flat_attention_triton(q, kc, vc, strides, table, bs, meta.pos, meta.qb_slot, meta.qb_start, meta.qb_len)
+    out = flat_attention_triton(q, kc, vc, strides, table, bs, meta.pos, meta.qb_slot, meta.qb_start, meta.qb_len,
+                                group=H // H_kv)
     ref = flat_attention_torch(q, cache, 0, meta.seqs)
-    tol = 1e-5 if dtype == torch.float32 else 2e-3
+    tol = 1e-5 if dtype == torch.float32 else 2e-3 if dtype == torch.float16 else 1.6e-2
     torch.testing.assert_close(out, ref, atol=tol, rtol=tol)
+
+
+@needs_triton
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("kind", ["slot", "paged"])
+@pytest.mark.parametrize("D", [8, 64])
+def test_triton_kernel_matches_torch(dtype, kind, D):
+    run_kernel_case(dtype, kind, D, H=3, H_kv=3)
+
+
+@needs_triton
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("kind", ["slot", "paged"])
+@pytest.mark.parametrize("H,H_kv", [(4, 2), (9, 3), (14, 2), (15, 5), (16, 2), (32, 4), (7, 1)])
+@pytest.mark.parametrize("D", [64, 128])
+def test_triton_kernel_gqa(dtype, kind, H, H_kv, D):
+    """Grouped-query attention: groups 2, 3, 7, 8; odd head counts; head_dim 64 and 128."""
+    run_kernel_case(dtype, kind, D, H, H_kv)
 
 
 def fused_backends(model):
@@ -281,3 +318,40 @@ def test_fused_step_size_ignores_idle_slots(model):
     big = Engine(model, max_slots=64, max_len=32, cuda_graph=False, fused=True, attn_backend="torch")
     assert small._flat_buckets() == big._flat_buckets()
     assert big._bucket_shape(4) == (1 + 4, 4)
+
+
+# ---- Llama-style model against HuggingFace ---------------------------------------------
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("n_head,n_kv_head,tied", [(4, 2, False), (4, 4, True), (6, 1, False)])
+def test_llama_matches_hf(device, n_head, n_kv_head, tied):
+    """Same random weights in HF's LlamaForCausalLM and ours: logits agree in fp32, for a
+    plain prompt, a cached decode, and a left-padded batch (RoPE positions from the mask)."""
+    hf = tiny_hf_llama(n_head, n_kv_head, tied).to(device)
+    ours = llama_from_hf(hf)
+    ids = torch.tensor([prompt(3, 20)], device=device)
+    with torch.no_grad():
+        torch.testing.assert_close(ours(ids), hf(ids).logits, atol=1e-4, rtol=1e-4)
+        am = torch.ones(2, 20, dtype=torch.long, device=device)
+        am[1, :7] = 0
+        batch = torch.cat([ids, ids])
+        pos = (am.cumsum(-1) - 1).clamp(min=0)
+        ref = hf(batch, attention_mask=am, position_ids=pos).logits
+        got = ours(batch, attention_mask=am)
+        torch.testing.assert_close(got[am.bool()], ref[am.bool()], atol=1e-4, rtol=1e-4)
+    assert generate_cached(ours, ids, 15).tolist() == generate_naive(ours, ids, 15).tolist()
+    hf_out = hf.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=15, do_sample=False,
+                         min_new_tokens=15, pad_token_id=0)
+    assert generate_cached(ours, ids, 15).tolist() == hf_out.tolist()
+
+
+def test_llama_keeps_rope_frequencies_fp32():
+    m = llama_from_hf(tiny_hf_llama()).half()
+    assert m.inv_freq.dtype == torch.float32 and m.embed_tokens.weight.dtype == torch.float16
+
+
+def test_llama_rejects_unsupported_configs():
+    from model import llama_config_from_hf
+    hf = tiny_hf_llama()
+    hf.config.rope_parameters = {"rope_type": "llama3", "rope_theta": 5e5, "factor": 32.0}
+    with pytest.raises(NotImplementedError):
+        llama_config_from_hf(hf.config)

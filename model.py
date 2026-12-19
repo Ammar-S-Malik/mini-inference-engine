@@ -1,7 +1,11 @@
-"""GPT-2 (124M) written from scratch, with an optional KV cache.
+"""GPT-2 and Llama-style models written from scratch, with KV caches.
 
 Everything in here is plain PyTorch ops on purpose: the point of the project is
 that you understand (and can later optimize) every line of the forward pass.
+
+Both models share the generation entry points in CausalLM (forward, prefill_slots,
+decode_slots, forward_flat); they differ only in their blocks, how tokens are
+embedded and how positions enter (GPT-2: a learned table; Llama: rotary embeddings).
 """
 from dataclasses import dataclass
 
@@ -40,6 +44,31 @@ class GPT2Config:
     n_embd: int = 768
     n_head: int = 12
     n_layer: int = 12
+
+    @property
+    def n_kv_head(self) -> int:  # every query head has its own key/value head
+        return self.n_head
+
+    @property
+    def head_dim(self) -> int:
+        return self.n_embd // self.n_head
+
+
+@dataclass
+class LlamaConfig:
+    """A Llama-style decoder (Llama 2, TinyLlama, SmolLM2). Defaults: TinyLlama 1.1B."""
+    vocab_size: int = 32000
+    n_ctx: int = 2048  # max_position_embeddings
+    n_embd: int = 2048
+    n_head: int = 32
+    n_kv_head: int = 4  # grouped-query attention: n_head / n_kv_head query heads share one K/V head
+    head_dim: int = 64
+    n_layer: int = 22
+    intermediate_size: int = 5632
+    rms_eps: float = 1e-5
+    rope_theta: float = 10000.0
+    tie_embeddings: bool = False
+    qkv_bias: bool = False  # bias on Q/K/V only (Qwen2.5); HF Llama's attention_bias also biases o_proj
 
 
 class KVCache:
@@ -250,6 +279,16 @@ class PagedKVCache:
         return slots, 0  # the extra block-table row: all entries point to the null block
 
 
+def flat_attend(q, layer_idx, cache, meta, group=1):
+    """Attention for a flat batch whose keys/values are already in the cache.
+    q: (T, H, D); group: query heads per key/value head. Returns (T, H, D)."""
+    if meta.backend == "triton":
+        kc, vc, strides, table, bs = cache.kernel_view(layer_idx)
+        return flat_attention_triton(q, kc, vc, strides, table, bs, meta.pos,
+                                     meta.qb_slot, meta.qb_start, meta.qb_len, group)
+    return flat_attention_torch(q, cache, layer_idx, meta.seqs)
+
+
 class Attention(nn.Module):
     def __init__(self, cfg: GPT2Config):
         super().__init__()
@@ -257,7 +296,7 @@ class Attention(nn.Module):
         self.c_attn = nn.Linear(cfg.n_embd, 3 * cfg.n_embd)
         self.c_proj = nn.Linear(cfg.n_embd, cfg.n_embd)
 
-    def forward(self, x, layer_idx: int, cache=None, mask=None, causal=False):
+    def forward(self, x, layer_idx: int, cache=None, mask=None, causal=False, rope=None):
         B, T, C = x.shape
         H = self.n_head
         q, k, v = self.c_attn(x).split(C, dim=2)
@@ -275,20 +314,14 @@ class Attention(nn.Module):
         out = out.transpose(1, 2).contiguous().view(B, T, C)
         return self.c_proj(out)
 
-    def forward_flat(self, x, layer_idx: int, cache, meta):
+    def forward_flat(self, x, layer_idx: int, cache, meta, rope=None):
         """x: (T, C), a flat batch of tokens from many sequences (see FlatMeta)."""
         T, C = x.shape
         H = self.n_head
         q, k, v = self.c_attn(x).split(C, dim=1)
         q, k, v = q.view(T, H, C // H), k.view(T, H, C // H), v.view(T, H, C // H)
         cache.write_flat(layer_idx, meta.tok_slot, meta.pos, k, v)  # write first: tokens attend to themselves
-        if meta.backend == "triton":
-            kc, vc, strides, table, bs = cache.kernel_view(layer_idx)
-            out = flat_attention_triton(q, kc, vc, strides, table, bs, meta.pos,
-                                        meta.qb_slot, meta.qb_start, meta.qb_len)
-        else:
-            out = flat_attention_torch(q, cache, layer_idx, meta.seqs)
-        return self.c_proj(out.reshape(T, C))
+        return self.c_proj(flat_attend(q, layer_idx, cache, meta).reshape(T, C))
 
 
 class MLP(nn.Module):
@@ -309,24 +342,34 @@ class Block(nn.Module):
         self.ln_2 = nn.LayerNorm(cfg.n_embd, eps=1e-5)
         self.mlp = MLP(cfg)
 
-    def forward(self, x, layer_idx: int, cache=None, mask=None, causal=False):
+    def forward(self, x, layer_idx: int, cache=None, mask=None, causal=False, rope=None):
         x = x + self.attn(self.ln_1(x), layer_idx, cache, mask, causal)
         x = x + self.mlp(self.ln_2(x))
         return x
 
-    def forward_flat(self, x, layer_idx: int, cache, meta):
+    def forward_flat(self, x, layer_idx: int, cache, meta, rope=None):
         x = x + self.attn.forward_flat(self.ln_1(x), layer_idx, cache, meta)
         return x + self.mlp(self.ln_2(x))
 
 
-class GPT2(nn.Module):
-    def __init__(self, cfg: GPT2Config = GPT2Config()):
-        super().__init__()
-        self.cfg = cfg
-        self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)  # token embeddings
-        self.wpe = nn.Embedding(cfg.n_ctx, cfg.n_embd)  # position embeddings
-        self.h = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
-        self.ln_f = nn.LayerNorm(cfg.n_embd, eps=1e-5)
+class CausalLM(nn.Module):
+    """Generation entry points shared by every model. A subclass provides:
+      h            the transformer blocks; each has forward(x, i, cache, mask, causal, rope)
+                   and forward_flat(x, i, cache, meta, rope)
+      embed(ids, pos) -> x      token (and, for GPT-2, position) embeddings
+      rope(pos)                 per-layer position input (None for GPT-2)
+      head(x) -> logits         final norm and output projection
+    pos is any shape of absolute positions matching ids: (T,), (B, T) or (B, 1).
+    """
+
+    def _blocks(self, x, pos, cache, mask=None, causal=False):
+        rope = self.rope(pos)
+        for i, block in enumerate(self.h):
+            x = block(x, i, cache, mask, causal, rope)
+        return x
+
+    def rope(self, pos):
+        return None
 
     def forward(self, idx, cache=None, attention_mask=None, position_ids=None):
         """idx: (B, T) token ids -> logits (B, T, vocab).
@@ -364,13 +407,10 @@ class GPT2(nn.Module):
                 diag[torch.arange(T, device=dev), torch.arange(T, device=dev) + (S - T)] = True
                 mask = mask | diag[None, None]
 
-        x = self.wte(idx) + self.wpe(position_ids)
-        for i, block in enumerate(self.h):
-            x = block(x, i, cache, mask, causal)
+        x = self._blocks(self.embed(idx, position_ids), position_ids, cache, mask, causal)
         if cache is not None:
             cache.advance(T)
-        x = self.ln_f(x)
-        return F.linear(x, self.wte.weight)  # lm_head is tied to wte
+        return self.head(x)
 
     def prefill_slots(self, ids, prompt_lens, cache, slots, starts=None, kv_len=None):
         """Prefill several prompts (or prompt chunks) in one pass, writing KV straight into `slots`.
@@ -408,14 +448,12 @@ class GPT2(nn.Module):
             mask = (torch.arange(kv_len, device=dev)[None, None, :] <= qpos[:, :, None])[:, None]
         cache.prefill = (slots, write_pos, None if starts is None else kv_len)
         try:
-            x = self.wte(ids) + self.wpe(pos)
-            for i, block in enumerate(self.h):
-                x = block(x, i, cache, mask, causal)
+            x = self._blocks(self.embed(ids, pos), pos, cache, mask, causal)
         finally:
             cache.prefill = None
         cache.lens[slots] = prompt_lens if starts is None else starts + prompt_lens
         x = x[torch.arange(n, device=dev), prompt_lens - 1]  # only the last real token needs logits
-        return F.linear(self.ln_f(x), self.wte.weight)
+        return self.head(x)
 
     def decode_slots(self, tokens, cache, kv_len: int):
         """One decode step for every slot at once (continuous batching).
@@ -429,11 +467,9 @@ class GPT2(nn.Module):
         cache.kv_len = kv_len
         # slot i may attend to keys 0..lens[i] (its own new key is written at lens[i])
         mask = (torch.arange(kv_len, device=dev)[None, :] <= cache.lens[:, None])[:, None, None, :]
-        x = self.wte(tokens) + self.wpe(cache.lens)[:, None, :]
-        for i, block in enumerate(self.h):
-            x = block(x, i, cache, mask)
-        x = self.ln_f(x)
-        return F.linear(x, self.wte.weight)[:, 0, :]
+        pos = cache.lens[:, None]
+        x = self._blocks(self.embed(tokens, pos), pos, cache, mask)
+        return self.head(x)[:, 0, :]
 
     def forward_flat(self, ids, cache, meta):
         """One pass over a flat batch: decode tokens and prompt chunks of many sequences.
@@ -442,10 +478,156 @@ class GPT2(nn.Module):
         the query blocks for attention. Keys/values of every token are written to the
         cache. Returns logits (L, vocab) for the tokens listed in meta.logit_idx.
         """
-        x = self.wte(ids) + self.wpe(meta.pos)
+        x = self.embed(ids, meta.pos)
+        rope = self.rope(meta.pos)
         for i, block in enumerate(self.h):
-            x = block.forward_flat(x, i, cache, meta)
-        return F.linear(self.ln_f(x[meta.logit_idx]), self.wte.weight)
+            x = block.forward_flat(x, i, cache, meta, rope)
+        return self.head(x[meta.logit_idx])
+
+
+class GPT2(CausalLM):
+    def __init__(self, cfg: GPT2Config = GPT2Config()):
+        super().__init__()
+        self.cfg = cfg
+        self.wte = nn.Embedding(cfg.vocab_size, cfg.n_embd)  # token embeddings
+        self.wpe = nn.Embedding(cfg.n_ctx, cfg.n_embd)  # position embeddings
+        self.h = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
+        self.ln_f = nn.LayerNorm(cfg.n_embd, eps=1e-5)
+
+    def embed(self, ids, pos):
+        return self.wte(ids) + self.wpe(pos)
+
+    def head(self, x):
+        return F.linear(self.ln_f(x), self.wte.weight)  # lm_head is tied to wte
+
+
+# ---- Llama-style models ----------------------------------------------------------------
+class RMSNorm(nn.Module):
+    """x / rms(x) * weight. Computed in fp32 and cast back BEFORE the weight multiply,
+    in the same order as HuggingFace, so fp16/bf16 results match it."""
+
+    def __init__(self, dim, eps):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x):
+        dt = x.dtype
+        x = x.float()
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return self.weight * x.to(dt)
+
+
+def rotate_half(x):
+    """Pairs dimension i with i + D/2 (HF's layout, not interleaved pairs)."""
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rope(x, cos, sin):
+    """x: (..., T, heads, D); cos, sin: (..., T, 1, D)."""
+    return x * cos + rotate_half(x) * sin
+
+
+class LlamaAttention(nn.Module):
+    def __init__(self, cfg: LlamaConfig):
+        super().__init__()
+        self.n_head, self.n_kv_head, self.head_dim = cfg.n_head, cfg.n_kv_head, cfg.head_dim
+        q, kv = cfg.n_head * cfg.head_dim, cfg.n_kv_head * cfg.head_dim
+        self.sizes = (q, kv, kv)
+        self.qkv = nn.Linear(cfg.n_embd, q + 2 * kv, bias=cfg.qkv_bias)  # q_proj, k_proj, v_proj fused
+        self.o_proj = nn.Linear(q, cfg.n_embd, bias=False)
+
+    def _qkv(self, x, rope):
+        """x: (..., T, C) -> q (..., T, H, D), k and v (..., T, H_kv, D); RoPE applied to q, k."""
+        q, k, v = self.qkv(x).split(self.sizes, dim=-1)
+        q = q.unflatten(-1, (self.n_head, self.head_dim))
+        k = k.unflatten(-1, (self.n_kv_head, self.head_dim))
+        v = v.unflatten(-1, (self.n_kv_head, self.head_dim))
+        cos, sin = rope
+        return apply_rope(q, cos, sin), apply_rope(k, cos, sin), v
+
+    def forward(self, x, layer_idx: int, cache=None, mask=None, causal=False, rope=None):
+        B, T, _ = x.shape
+        q, k, v = (t.transpose(1, 2) for t in self._qkv(x, rope))  # (B, heads, T, D)
+        if cache is not None:
+            k, v = cache.update(layer_idx, k, v)  # keys are cached already rotated
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal,
+                                             enable_gqa=self.n_kv_head != self.n_head)
+        return self.o_proj(out.transpose(1, 2).reshape(B, T, -1))
+
+    def forward_flat(self, x, layer_idx: int, cache, meta, rope):
+        T = x.size(0)
+        q, k, v = self._qkv(x, rope)  # (T, heads, D)
+        cache.write_flat(layer_idx, meta.tok_slot, meta.pos, k, v)
+        out = flat_attend(q, layer_idx, cache, meta, self.n_head // self.n_kv_head)
+        return self.o_proj(out.reshape(T, -1))
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, cfg: LlamaConfig):
+        super().__init__()
+        self.gate_up = nn.Linear(cfg.n_embd, 2 * cfg.intermediate_size, bias=False)  # gate_proj, up_proj fused
+        self.down = nn.Linear(cfg.intermediate_size, cfg.n_embd, bias=False)
+
+    def forward(self, x):
+        gate, up = self.gate_up(x).chunk(2, dim=-1)
+        return self.down(F.silu(gate) * up)
+
+
+class LlamaBlock(nn.Module):
+    def __init__(self, cfg: LlamaConfig):
+        super().__init__()
+        self.norm_1 = RMSNorm(cfg.n_embd, cfg.rms_eps)
+        self.attn = LlamaAttention(cfg)
+        self.norm_2 = RMSNorm(cfg.n_embd, cfg.rms_eps)
+        self.mlp = SwiGLU(cfg)
+
+    def forward(self, x, layer_idx: int, cache=None, mask=None, causal=False, rope=None):
+        x = x + self.attn(self.norm_1(x), layer_idx, cache, mask, causal, rope)
+        return x + self.mlp(self.norm_2(x))
+
+    def forward_flat(self, x, layer_idx: int, cache, meta, rope):
+        x = x + self.attn.forward_flat(self.norm_1(x), layer_idx, cache, meta, rope)
+        return x + self.mlp(self.norm_2(x))
+
+
+class Llama(CausalLM):
+    def __init__(self, cfg: LlamaConfig = LlamaConfig()):
+        super().__init__()
+        self.cfg = cfg
+        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.n_embd)
+        self.h = nn.ModuleList([LlamaBlock(cfg) for _ in range(cfg.n_layer)])
+        self.norm = RMSNorm(cfg.n_embd, cfg.rms_eps)
+        self.lm_head = None if cfg.tie_embeddings else nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
+        # RoPE inverse frequencies: a plain attribute, not a buffer, so model.to(dtype) never
+        # rounds them (they must stay fp32); _apply below moves them with the parameters.
+        self.inv_freq = self.inv_freq_of(cfg)
+
+    @staticmethod
+    def inv_freq_of(cfg):
+        return 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float) / cfg.head_dim))
+
+    def _apply(self, fn, *args, **kwargs):
+        super()._apply(fn, *args, **kwargs)
+        self.inv_freq = self.inv_freq.to(self.embed_tokens.weight.device)
+        return self
+
+    def embed(self, ids, pos):
+        return self.embed_tokens(ids)  # positions enter through RoPE only
+
+    def rope(self, pos):
+        """cos, sin for each position, (..., T, 1, D): angles and cos/sin in fp32, then
+        cast to the model dtype (HF's order). Computed per step from the positions, which
+        are already on the GPU, so CUDA graphs capture it."""
+        freqs = pos.float()[..., None] * self.inv_freq
+        emb = torch.cat((freqs, freqs), dim=-1)
+        dt = self.embed_tokens.weight.dtype
+        return emb.cos().to(dt)[..., None, :], emb.sin().to(dt)[..., None, :]
+
+    def head(self, x):
+        w = self.embed_tokens.weight if self.lm_head is None else self.lm_head.weight
+        return F.linear(self.norm(x), w)
 
 
 def load_gpt2(device: str = "cuda", dtype: torch.dtype = torch.float32) -> GPT2:
@@ -474,3 +656,85 @@ def load_gpt2(device: str = "cuda", dtype: torch.dtype = torch.float32) -> GPT2:
     model = GPT2(cfg)
     model.load_state_dict(new)  # strict: any naming mistake fails loudly
     return model.to(device=device, dtype=dtype).eval()
+
+
+def llama_config_from_hf(c) -> LlamaConfig:
+    """Our config from a HuggingFace LlamaConfig. Fails loudly on features we don't implement."""
+    if c.model_type != "llama":
+        raise NotImplementedError(f"model_type {c.model_type!r}: only plain Llama is supported")
+    rope = c.rope_parameters
+    if rope.get("rope_type", "default") != "default":
+        raise NotImplementedError(f"RoPE scaling {rope['rope_type']!r} is not supported")
+    if getattr(c, "mlp_bias", False) or getattr(c, "attention_bias", False):
+        raise NotImplementedError("MLP / attention bias is not supported")
+    if c.hidden_act != "silu":
+        raise NotImplementedError(f"activation {c.hidden_act!r} is not supported")
+    return LlamaConfig(
+        vocab_size=c.vocab_size, n_ctx=c.max_position_embeddings, n_embd=c.hidden_size,
+        n_head=c.num_attention_heads, n_kv_head=c.num_key_value_heads,
+        head_dim=getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads,
+        n_layer=c.num_hidden_layers, intermediate_size=c.intermediate_size, rms_eps=c.rms_norm_eps,
+        rope_theta=rope["rope_theta"], tie_embeddings=c.tie_word_embeddings)
+
+
+def llama_from_hf(hf) -> Llama:
+    """Copy a HuggingFace LlamaForCausalLM's weights into our Llama (on hf's device/dtype).
+    HF Llama uses plain nn.Linear, so weights load as they are, no transposes; Q/K/V and
+    gate/up are concatenated so each runs as one matmul."""
+    cfg = llama_config_from_hf(hf.config)
+    sd = dict(hf.state_dict())
+    w = sd["model.embed_tokens.weight"]
+    if cfg.tie_embeddings:
+        sd.pop("lm_head.weight", None)  # the same tensor as the embedding
+    new = {"embed_tokens.weight": sd.pop("model.embed_tokens.weight"), "norm.weight": sd.pop("model.norm.weight")}
+    if not cfg.tie_embeddings:
+        new["lm_head.weight"] = sd.pop("lm_head.weight")
+    for i in range(cfg.n_layer):
+        p, o = f"model.layers.{i}.", f"h.{i}."
+        new[o + "norm_1.weight"] = sd.pop(p + "input_layernorm.weight")
+        new[o + "norm_2.weight"] = sd.pop(p + "post_attention_layernorm.weight")
+        new[o + "attn.qkv.weight"] = torch.cat([sd.pop(p + f"self_attn.{n}_proj.weight") for n in "qkv"])
+        new[o + "attn.o_proj.weight"] = sd.pop(p + "self_attn.o_proj.weight")
+        new[o + "mlp.gate_up.weight"] = torch.cat([sd.pop(p + "mlp.gate_proj.weight"), sd.pop(p + "mlp.up_proj.weight")])
+        new[o + "mlp.down.weight"] = sd.pop(p + "mlp.down_proj.weight")
+    if sd:  # a HF weight we did not use means a feature we would silently ignore
+        raise NotImplementedError(f"unsupported weights: {sorted(sd)[:5]}")
+    with torch.device("meta"):  # no point initialising weights that are overwritten next
+        model = Llama(cfg)
+    model.load_state_dict(new, strict=True, assign=True)  # strict: any naming mistake fails loudly
+    model.inv_freq = Llama.inv_freq_of(cfg)  # the one made above is on the meta device
+    return model.to(device=w.device, dtype=w.dtype).eval()
+
+
+MODELS = {  # short names for the command line
+    "gpt2": "gpt2",
+    "smollm2": "HuggingFaceTB/SmolLM2-135M",
+    "smollm2-360m": "HuggingFaceTB/SmolLM2-360M",
+    "tinyllama": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+}
+
+
+def cli_settings(argv=None):
+    """Model and dtype from the command line: --model NAME (default gpt2), --fp16 / --bf16
+    (default fp32). Returns (HF model id, dtype, tag for printing)."""
+    import sys
+
+    argv = sys.argv[1:] if argv is None else argv
+    name = argv[argv.index("--model") + 1] if "--model" in argv else "gpt2"
+    dtype = torch.float16 if "--fp16" in argv else torch.bfloat16 if "--bf16" in argv else torch.float32
+    tag = {torch.float16: "fp16", torch.bfloat16: "bf16", torch.float32: "fp32"}[dtype]
+    hf_id = MODELS.get(name, name)
+    return hf_id, dtype, tag if hf_id == "gpt2" else f"{name} {tag}"
+
+
+def load_model(name: str = "gpt2", device: str = "cuda", dtype: torch.dtype = torch.float32) -> CausalLM:
+    """Our model with pretrained weights: a short name from MODELS or a HF Llama model id."""
+    hf_id = MODELS.get(name, name)
+    if hf_id == "gpt2":
+        return load_gpt2(device, dtype)
+    from transformers import AutoModelForCausalLM
+
+    hf = AutoModelForCausalLM.from_pretrained(hf_id, dtype=torch.float32)  # fp32 copy, cast after
+    model = llama_from_hf(hf)
+    del hf
+    return model.to(device=device, dtype=dtype)

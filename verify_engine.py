@@ -5,23 +5,21 @@ graphs, then chunked prefill (a token budget small enough to split every prompt)
 the paged KV cache, and both together. Uses fewer slots than requests, so slots are freed and refilled mid-run,
 and output lengths that cross several CUDA-graph attention buckets.
 
-Usage:  python verify_engine.py            (fp32)
-        python verify_engine.py --fp16
+Usage:  python verify_engine.py                  (GPT-2, fp32)
+        python verify_engine.py --fp16 | --bf16
+        python verify_engine.py --model smollm2  (or tinyllama, or a HF Llama model id)
 """
-import sys
-
 import torch
 from transformers import AutoTokenizer
 
 from engine import Engine, Request
 from generate import generate_cached
-from model import load_gpt2
+from model import cli_settings, load_model
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
-dtype = torch.float16 if "--fp16" in sys.argv else torch.float32
-tag = "fp16" if dtype == torch.float16 else "fp32"
-tok = AutoTokenizer.from_pretrained("gpt2")
-model = load_gpt2(device, dtype)
+hf_id, dtype, tag = cli_settings()
+tok = AutoTokenizer.from_pretrained(hf_id)
+model = load_model(hf_id, device, dtype)
 
 prompts = [
     "The future of efficient AI inference is",
@@ -45,11 +43,12 @@ for r in make_requests():
     ids = torch.tensor([r.prompt_ids], device=device)
     refs.append(generate_cached(model, ids, r.max_new_tokens)[0, len(r.prompt_ids):].tolist())
 
-# In fp16 a different (but correct) kernel can flip greedy argmax when two tokens are
-# within rounding error of each other (one fp16 step is 0.0625 at |logit| ~ 100).
-# fp16 passes a mismatch only if, at the FIRST differing token, the reference model
-# itself rates the engine's choice within TIE_TOL of its own best token.
-TIE_TOL = 0.125
+# In fp16/bf16 a different (but correct) kernel can flip greedy argmax when two tokens are
+# within rounding error of each other (one fp16 step is 0.0625 at |logit| ~ 100; bf16
+# keeps 3 fewer mantissa bits, so its steps are 8x larger at the same magnitude).
+# A mismatch passes only if, at the FIRST differing token, the reference model itself
+# rates the engine's choice within TIE_TOL of its own best token. fp32 allows none.
+TIE_TOL = {torch.float32: 0.0, torch.float16: 0.125, torch.bfloat16: 0.5}[dtype]
 
 
 @torch.no_grad()
@@ -57,7 +56,7 @@ def near_tie(r, ref):
     d = next(i for i, (a, b) in enumerate(zip(ref, r.tokens)) if a != b)
     logits = model(torch.tensor([r.prompt_ids + ref[:d]], device=device))[0, -1].float()
     gap = (logits[ref[d]] - logits[r.tokens[d]]).item()
-    return d, gap, dtype == torch.float16 and gap <= TIE_TOL
+    return d, gap, dtype != torch.float32 and gap <= TIE_TOL
 
 
 graphs = [False, True] if device == "cuda" else [False]
@@ -84,7 +83,7 @@ for (label, kw), graph in [(m, g) for m in modes for g in graphs]:
     status = "BAD" if bad else "OK "
     print(f"[{tag}] [{status}] {name:<46} {stats['tokens']} tokens in {stats['steps']} decode steps")
     for r, d, gap in ties:
-        print(f"   req {r.rid}: fp16 near-tie at token {d} (logit gap {gap:.3f}), allowed")
+        print(f"   req {r.rid}: near-tie at token {d} (logit gap {gap:.3f}), allowed")
     for r, d, gap in bad:
         print(f"   req {r.rid} diverges at token {d} (logit gap {gap:.3f})")
         print(f"   req {r.rid} alone :", tok.decode(refs[r.rid]))

@@ -83,7 +83,8 @@ class Engine:
         self.block_size = block_size
         p = next(model.parameters())
         self.device, self.dtype = p.device, p.dtype
-        dims = (cfg.n_layer, max_slots, cfg.n_head, max_len, cfg.n_embd // cfg.n_head, self.device, self.dtype)
+        # caches hold the key/value heads only: with grouped-query attention fewer than the query heads
+        dims = (cfg.n_layer, max_slots, cfg.n_kv_head, max_len, cfg.head_dim, self.device, self.dtype)
         if self.paged:
             self.cache = PagedKVCache(*dims, num_blocks=kv_blocks, block_size=block_size)
         else:

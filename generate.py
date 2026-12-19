@@ -43,7 +43,7 @@ def generate_batched(model, input_ids, attention_mask, max_new_tokens):
     cfg = model.cfg
     p = next(model.parameters())
     cache = StaticKVCache(
-        cfg.n_layer, B, cfg.n_head, P + max_new_tokens, cfg.n_embd // cfg.n_head, p.device, p.dtype
+        cfg.n_layer, B, cfg.n_kv_head, P + max_new_tokens, cfg.head_dim, p.device, p.dtype
     )
     mask = attention_mask
     logits = model(input_ids, cache, attention_mask=mask)[:, -1, :]  # prefill

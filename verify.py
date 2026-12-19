@@ -1,28 +1,27 @@
-"""Correctness check: our from-scratch GPT-2 must match HuggingFace's.
+"""Correctness check: our from-scratch model must match HuggingFace's.
 
-Usage:  python verify.py            (fp32)
-        python verify.py --fp16     (both models in fp16)
+Usage:  python verify.py                      (GPT-2, fp32)
+        python verify.py --fp16 | --bf16      (both models in that dtype)
+        python verify.py --model smollm2      (or tinyllama, or a HF Llama model id)
 """
-import sys
-
 import torch
-from transformers import AutoTokenizer, GPT2LMHeadModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from generate import generate_cached, generate_naive
-from model import load_gpt2
+from model import cli_settings, load_model
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
-dtype = torch.float16 if "--fp16" in sys.argv else torch.float32
-tag = "fp16" if dtype == torch.float16 else "fp32"
-tok = AutoTokenizer.from_pretrained("gpt2")
+hf_id, dtype, tag = cli_settings()
+tok = AutoTokenizer.from_pretrained(hf_id)
 prompt = "The future of efficient AI inference is"
 ids = tok(prompt, return_tensors="pt").input_ids.to(device)
 
-ours = load_gpt2(device, dtype)
-hf = GPT2LMHeadModel.from_pretrained("gpt2").to(device=device, dtype=dtype).eval()
+ours = load_model(hf_id, device, dtype)
+hf = AutoModelForCausalLM.from_pretrained(hf_id, dtype=dtype).to(device).eval()
 
-# fp16 rounds every op, so the two implementations drift further apart; logits are O(100).
-tol = 1e-3 if dtype == torch.float32 else 0.25
+# fp16/bf16 round every op, so the two implementations drift further apart (GPT-2 logits
+# are O(100)); bf16 keeps 3 fewer mantissa bits than fp16.
+tol = {torch.float32: 1e-3, torch.float16: 0.25, torch.bfloat16: 1.0}[dtype]
 with torch.no_grad():
     diff = (ours(ids).float() - hf(ids).logits.float()).abs().max().item()
 print(f"[{tag}] 1) max |logit difference| vs HuggingFace: {diff:.2e} (tolerance {tol:g})")
@@ -35,7 +34,7 @@ with torch.no_grad():
         attention_mask=torch.ones_like(ids),
         max_new_tokens=N,
         do_sample=False,
-        pad_token_id=tok.eos_token_id,
+        pad_token_id=tok.eos_token_id if tok.pad_token_id is None else tok.pad_token_id,
     )
 naive = generate_naive(ours, ids, N)
 cached = generate_cached(ours, ids, N)
